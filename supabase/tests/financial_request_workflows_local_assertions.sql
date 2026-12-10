@@ -694,7 +694,7 @@ BEGIN
      OR to_regprocedure('public.verify_deposit_request(uuid,text,text,uuid)') IS NOT NULL
      OR to_regprocedure('public.complete_verified_withdrawal(uuid,text,text,uuid)') IS NOT NULL
      OR to_regprocedure('public.mark_withdrawal_processing(uuid,uuid)') IS NOT NULL
-     OR to_regprocedure('public.create_deposit_request(text,text,numeric,uuid)') IS NOT NULL
+     OR to_regprocedure('public.create_deposit_request(text,text,numeric,uuid)') IS NULL
      OR to_regprocedure('public.create_deposit_request(text,numeric,uuid)') IS NULL
      OR EXISTS (
        SELECT 1

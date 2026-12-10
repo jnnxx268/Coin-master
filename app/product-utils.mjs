@@ -1,3 +1,5 @@
+import { normalizeCountryCode } from "./locale-data.mjs";
+
 const LANGUAGE_LOCALES = {
   English: 'en',
   French: 'fr',
@@ -6,45 +8,51 @@ const LANGUAGE_LOCALES = {
   German: 'de',
 };
 
-const COUNTRY_REGION_CODES = {
-  Argentina: 'AR',
-  Brazil: 'BR',
-  Canada: 'CA',
-  Chile: 'CL',
-  China: 'CN',
-  Colombia: 'CO',
-  'Costa Rica': 'CR',
-  'Dominican Republic': 'DO',
-  France: 'FR',
-  Germany: 'DE',
-  Ghana: 'GH',
-  India: 'IN',
-  Italy: 'IT',
-  Jamaica: 'JM',
-  Japan: 'JP',
-  Mexico: 'MX',
-  Netherlands: 'NL',
-  Nigeria: 'NG',
-  Panama: 'PA',
-  Peru: 'PE',
-  Singapore: 'SG',
-  'South Korea': 'KR',
-  Spain: 'ES',
-  Switzerland: 'CH',
-  'United Kingdom': 'GB',
-  'United States': 'US',
-};
-
 export const PLAN_PRICES = Object.freeze({
-  starter: 0,
-  active: 19,
-  advanced: 49,
+  free: 0,
+  starter: 12,
+  pro: 29,
+  advanced: 59,
 });
 
-export const normalizePlanKey = (value) =>
-  typeof value === 'string' && Object.hasOwn(PLAN_PRICES, value)
-    ? value
+export const PLAN_TRADING_CAPITAL = Object.freeze({
+  free: 5,
+  starter: 20,
+  pro: 55,
+  advanced: 180,
+});
+
+export const SUPPORTED_ASSET_NETWORKS = Object.freeze({
+  BTC: Object.freeze(['Bitcoin']),
+  ETH: Object.freeze(['Ethereum (ERC20)']),
+  USDT: Object.freeze(['TRON (TRC20)']),
+  USDC: Object.freeze(['Ethereum (ERC20)']),
+  LTC: Object.freeze(['Litecoin']),
+  BNB: Object.freeze(['BNB Smart Chain (BEP20)']),
+  SOL: Object.freeze(['Solana']),
+});
+
+const DEPOSIT_PAIR_PRECISIONS = Object.freeze({
+  'BTC|Bitcoin': 8,
+  'ETH|Ethereum (ERC20)': 8,
+  'USDT|TRON (TRC20)': 6,
+  'USDC|Ethereum (ERC20)': 6,
+  'LTC|Litecoin': 8,
+  'BNB|BNB Smart Chain (BEP20)': 8,
+  'SOL|Solana': 8,
+});
+
+export const getDepositAssetPrecision = (asset, network) =>
+  SUPPORTED_ASSET_NETWORKS[asset]?.includes(network)
+    ? DEPOSIT_PAIR_PRECISIONS[`${asset}|${network}`]
     : null;
+
+export const normalizePlanKey = (value) =>
+  value === 'active'
+    ? 'pro'
+    : typeof value === 'string' && Object.hasOwn(PLAN_PRICES, value)
+      ? value
+      : null;
 
 export const createPlanSelectionStore = (
   storage,
@@ -95,19 +103,33 @@ export const createPlanSelectionStore = (
   return { getSnapshot, subscribe, select };
 };
 
-export const buildSignupMetadata = (country, language, selectedPlan) => {
+export const buildSignupMetadata = ({
+  firstName,
+  lastName,
+  username,
+  dateOfBirth,
+  country,
+  language,
+  currency,
+  selectedPlan,
+}) => {
   const plan = normalizePlanKey(selectedPlan);
 
   return {
-    country,
+    first_name: firstName.trim(),
+    last_name: lastName.trim(),
+    username: username.trim(),
+    date_of_birth: dateOfBirth,
+    country_code: normalizeCountryCode(country),
     preferred_language: language,
+    currency_code: currency,
     ...(plan ? { selected_plan: plan } : {}),
   };
 };
 
 export const resolveAppLocale = (language, country) => {
   const languageCode = LANGUAGE_LOCALES[language] || 'en';
-  const regionCode = COUNTRY_REGION_CODES[country];
+  const regionCode = normalizeCountryCode(country);
   return regionCode ? `${languageCode}-${regionCode}` : languageCode;
 };
 
@@ -196,7 +218,90 @@ export const getConversionEstimate = (
     : null;
 };
 
-const parseFinancialAmountCents = (amount) => {
+export const convertAmountDenomination = (
+  amount,
+  fromDenomination,
+  toDenomination,
+  assetPrice
+) => {
+  const parsedAmount =
+    typeof amount === 'string' && amount.trim() !== ''
+      ? Number(amount)
+      : amount;
+  if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) return null;
+  if (fromDenomination === toDenomination) return parsedAmount;
+  if (!Number.isFinite(assetPrice) || assetPrice <= 0) return null;
+  if (fromDenomination === 'asset' && toDenomination === 'display') {
+    const convertedAmount = parsedAmount * assetPrice;
+    return Number.isFinite(convertedAmount) ? convertedAmount : null;
+  }
+  if (fromDenomination === 'display' && toDenomination === 'asset') {
+    const convertedAmount = parsedAmount / assetPrice;
+    return Number.isFinite(convertedAmount) ? convertedAmount : null;
+  }
+  return null;
+};
+
+const parseAssetAmountUnits = (amount, precision = 8) => {
+  const text = typeof amount === 'number' && Number.isFinite(amount)
+    ? String(amount)
+    : typeof amount === 'string'
+      ? amount.trim()
+      : '';
+  const match = /^(?:(\d+)(?:\.(\d+))?|\.(\d+))$/.exec(text);
+  if (!match) return null;
+
+  const wholePart = match[1] || '0';
+  const fractionalPart = match[2] ?? match[3] ?? '';
+  if (fractionalPart.length > precision) return null;
+  const scale = 10n ** BigInt(precision);
+  const units = BigInt(wholePart) * scale
+    + BigInt(fractionalPart.padEnd(precision, '0') || '0');
+  if (units <= 0n || units > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+  return Number(units);
+};
+
+const assetAmountFromUnits = (units, precision = 8) =>
+  units / Number(10n ** BigInt(precision));
+
+const parseDepositFeePercentUnits = (feePercent) => {
+  const text = typeof feePercent === 'number' && Number.isFinite(feePercent)
+    ? String(feePercent)
+    : typeof feePercent === 'string'
+      ? feePercent.trim()
+      : '';
+  const match = /^(?:(\d+)(?:\.(\d{0,4}))?|\.(\d{1,4}))$/.exec(text);
+  if (!match) return null;
+
+  const wholePart = match[1] || '0';
+  const fractionalPart = match[2] ?? match[3] ?? '';
+  const units = BigInt(wholePart) * 10_000n
+    + BigInt(fractionalPart.padEnd(4, '0') || '0');
+  return units >= 0n && units < 1_000_000n ? units : null;
+};
+
+export const getDepositFeeDetails = (amount, feePercent, precision = 8) => {
+  const grossUnits = parseAssetAmountUnits(amount, precision);
+  const feePercentUnits = parseDepositFeePercentUnits(feePercent);
+  if (grossUnits === null) return null;
+  if (feePercentUnits === null) return null;
+
+  const grossAmountUnits = BigInt(grossUnits);
+  const feeUnits = Number(
+    (grossAmountUnits * feePercentUnits + 500_000n) / 1_000_000n,
+  );
+  if (feeUnits >= grossUnits) return null;
+
+  const grossAmount = assetAmountFromUnits(grossUnits, precision);
+  const feeAmount = assetAmountFromUnits(feeUnits, precision);
+  return {
+    grossAmount,
+    feeAmount,
+    netAmount: assetAmountFromUnits(grossUnits - feeUnits, precision),
+  };
+};
+
+export const getDisplayDepositFeeDetails = (amount, feePercent) => {
   const text = typeof amount === 'number' && Number.isFinite(amount)
     ? String(amount)
     : typeof amount === 'string'
@@ -204,38 +309,39 @@ const parseFinancialAmountCents = (amount) => {
       : '';
   const match = /^(?:(\d+)(?:\.(\d{0,2}))?|\.(\d{1,2}))$/.exec(text);
   if (!match) return null;
+  const feePercentUnits = parseDepositFeePercentUnits(feePercent);
+  if (feePercentUnits === null) return null;
 
   const wholePart = match[1] || '0';
   const fractionalPart = match[2] ?? match[3] ?? '';
-  const cents = BigInt(wholePart) * 100n
+  const grossUnits = BigInt(wholePart) * 100n
     + BigInt(fractionalPart.padEnd(2, '0') || '0');
-  if (cents <= 0n || cents > BigInt(Number.MAX_SAFE_INTEGER)) return null;
-  return Number(cents);
-};
+  if (grossUnits <= 0n) return null;
 
-const financialAmountFromCents = (cents) => cents / 100;
+  const feeUnits =
+    (grossUnits * feePercentUnits + 500_000n) / 1_000_000n;
+  if (feeUnits >= grossUnits) return null;
 
-export const getDepositFeeDetails = (amount) => {
-  const grossCents = parseFinancialAmountCents(amount);
-  if (grossCents === null) return null;
-
-  const feeCents = Number(
-    (BigInt(grossCents) * 7n + 50n) / 100n
-  );
-  const grossAmount = financialAmountFromCents(grossCents);
-  const feeAmount = financialAmountFromCents(feeCents);
   return {
-    grossAmount,
-    feeAmount,
-    netAmount: financialAmountFromCents(grossCents - feeCents),
+    grossAmount: Number(grossUnits) / 100,
+    feeAmount: Number(feeUnits) / 100,
+    netAmount: Number(grossUnits - feeUnits) / 100,
   };
 };
 
-export const getWithdrawalFeeDetails = (amount) => {
-  const amountCents = parseFinancialAmountCents(amount);
-  if (amountCents === null) return null;
+export const normalizeDisplayAmountInput = (value) => {
+  if (typeof value !== 'string' || value.trim() === '') return '';
+  const normalized = value.trim().replace(/,/g, '');
+  if (!/^(?:\d+(?:\.\d{0,2})?)$/.test(normalized)) return value;
+  const [whole = '0', fraction = ''] = normalized.split('.');
+  return `${whole}.${fraction.padEnd(2, '0')}`;
+};
 
-  const requestedAmount = financialAmountFromCents(amountCents);
+export const getWithdrawalFeeDetails = (amount) => {
+  const amountUnits = parseAssetAmountUnits(amount);
+  if (amountUnits === null) return null;
+
+  const requestedAmount = assetAmountFromUnits(amountUnits);
   return {
     grossAmount: requestedAmount,
     feeAmount: 0,
@@ -283,7 +389,10 @@ export const filterTransactionsByType = (transactions, type) =>
     ? transactions
     : transactions.filter((transaction) => transaction.type === type);
 
-export const getTransactionStatusPresentation = (status) => {
+export const getTransactionStatusPresentation = (
+  status,
+  { pendingDeposit = false } = {}
+) => {
   const normalizedStatus = typeof status === 'string'
     ? status.trim().toLowerCase().replaceAll(/[_-]+/g, ' ')
     : '';
@@ -293,6 +402,8 @@ export const getTransactionStatusPresentation = (status) => {
     cancelled: 'canceled',
   };
   const label = statusAliases[normalizedStatus] || normalizedStatus || 'Unknown';
+  const isPendingDeposit = pendingDeposit && label === 'pending';
+  const displayLabel = isPendingDeposit ? 'Processing' : label;
   const styles = {
     completed: 'border-emerald-500/20 bg-emerald-500/10 text-emerald-400',
     pending: 'border-amber-500/20 bg-amber-500/10 text-amber-300',
@@ -308,11 +419,33 @@ export const getTransactionStatusPresentation = (status) => {
   };
 
   return {
-    label,
+    label: displayLabel,
     className: `inline-flex rounded-full border px-2 py-1 text-[10px] ${
-      styles[label] || 'border-zinc-700 bg-zinc-800/60 text-zinc-300'
+      styles[isPendingDeposit ? 'processing' : label] ||
+      'border-zinc-700 bg-zinc-800/60 text-zinc-300'
     }`,
   };
+};
+
+export const formatSupabaseError = (error, fallback = 'Request failed') => {
+  const code = typeof error?.code === 'string' ? error.code : '';
+  const message = typeof error?.message === 'string'
+    ? error.message
+    : '';
+  const details = typeof error?.details === 'string'
+    ? error.details
+    : '';
+  const hint = typeof error?.hint === 'string'
+    ? error.hint
+    : '';
+
+  if (!code && !message && !details) return fallback;
+  const parts = [];
+  if (code) parts.push(code);
+  if (message) parts.push(message);
+  if (details && details !== message) parts.push(details);
+  if (hint && hint !== message && hint !== details) parts.push(hint);
+  return parts.join(' - ');
 };
 
 export const getAuthenticationErrorMessage = (error) => {
@@ -376,4 +509,101 @@ export const getPasswordRecoveryFailureKind = (urlValue) => {
 
   if (!errorCode && !error) return null;
   return errorCode === 'otp_expired' ? 'expired' : 'verification_failed';
+};
+
+export const clearPasswordRecoveryCallbackFromUrl = (urlValue) => {
+  const url = new URL(urlValue);
+  const callbackParams = [
+    'access_token',
+    'code',
+    'error',
+    'error_code',
+    'error_description',
+    'expires_at',
+    'expires_in',
+    'provider_refresh_token',
+    'provider_token',
+    'refresh_token',
+    'sb_flow_id',
+    'state',
+    'token_type',
+    'type',
+  ];
+
+  const isRecoveryCallback = (params) =>
+    ['access_token', 'code', 'error', 'error_code', 'refresh_token'].some(
+      (param) => params.has(param)
+    ) || params.get('type') === 'recovery';
+  const queryHasCallbackParams = isRecoveryCallback(url.searchParams);
+  if (queryHasCallbackParams) {
+    for (const param of callbackParams) {
+      url.searchParams.delete(param);
+    }
+  }
+
+  const hash = url.hash.slice(1);
+  const hashParams = new URLSearchParams(hash);
+  const hashHasCallbackParams = isRecoveryCallback(hashParams);
+  if (hashHasCallbackParams) {
+    for (const param of callbackParams) {
+      hashParams.delete(param);
+    }
+    url.hash = hashParams.size ? hashParams.toString() : '';
+  }
+
+  return url.toString();
+};
+
+const PASSWORD_RECOVERY_MAX_AGE_MS = 60 * 60 * 1000;
+
+export const createPasswordRecoveryState = (
+  userId,
+  sessionExpiresAt,
+  now = Date.now()
+) => {
+  const expiresAtFromSession = Number(sessionExpiresAt) * 1000;
+  if (
+    typeof userId !== 'string' ||
+    userId.length === 0 ||
+    !Number.isFinite(expiresAtFromSession) ||
+    !Number.isFinite(now)
+  ) {
+    return null;
+  }
+
+  const expiresAt = Math.min(
+    expiresAtFromSession,
+    now + PASSWORD_RECOVERY_MAX_AGE_MS
+  );
+  return expiresAt > now
+    ? { userId, startedAt: now, expiresAt }
+    : null;
+};
+
+export const parsePasswordRecoveryState = (
+  storedState,
+  userId,
+  now = Date.now()
+) => {
+  if (typeof storedState !== 'string' || typeof userId !== 'string') {
+    return null;
+  }
+
+  try {
+    const state = JSON.parse(storedState);
+    if (
+      !state ||
+      state.userId !== userId ||
+      !Number.isFinite(state.startedAt) ||
+      !Number.isFinite(state.expiresAt) ||
+      state.startedAt > now ||
+      state.expiresAt <= now ||
+      state.expiresAt > state.startedAt + PASSWORD_RECOVERY_MAX_AGE_MS
+    ) {
+      return null;
+    }
+    return state;
+  } catch {
+    return null;
+  }
 };

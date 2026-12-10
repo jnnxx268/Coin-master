@@ -121,6 +121,12 @@ docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
   < supabase/migrations/20261113110000_internal_admin_financial_workflows.sql
 docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
   -U postgres -d postgres \
+  < supabase/migrations/20261125100000_internal_deposit_reference_workflow.sql
+docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
+  -U postgres -d postgres \
+  < supabase/migrations/20261125100000_internal_deposit_reference_workflow.sql
+docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
+  -U postgres -d postgres \
   < supabase/tests/financial_workflow_upgrade_assertions.sql
 docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
   -U postgres -d postgres \
@@ -134,6 +140,27 @@ docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
 docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
   -U postgres -d postgres \
   < supabase/tests/financial_request_workflows_local_assertions.sql
+docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
+  -U postgres -d postgres \
+  < supabase/tests/internal_deposit_reference_local_assertions.sql
+docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
+  -U postgres -d postgres \
+  < supabase/migrations/20261126100000_correct_account_activity_and_financial_workflows.sql
+docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
+  -U postgres -d postgres \
+  < supabase/tests/account_activity_corrections_local_assertions.sql
+docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
+  -U postgres -d postgres \
+  < supabase/migrations/20261127100000_admin_deposit_destination_management.sql
+docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
+  -U postgres -d postgres \
+  < supabase/tests/admin_deposit_destination_management_local_assertions.sql
+docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
+  -U postgres -d postgres \
+  < supabase/migrations/20261128100000_complete_deposit_transaction_notification_workflow.sql
+docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
+  -U postgres -d postgres \
+  < supabase/tests/complete_deposit_transaction_notification_local_assertions.sql
 
 run_request() {
   local actor_id="$1"
@@ -352,5 +379,58 @@ END;
 $assert_legacy_admin_send$;
 SQL
 
+docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
+  -U postgres -d postgres \
+  < supabase/migrations/20261210100000_subscription_registration_preferences.sql
+docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
+  -U postgres -d postgres \
+  < supabase/tests/subscription_preferences_local_assertions.sql
+docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
+  -U postgres -d postgres \
+  < supabase/migrations/20261210120000_internal_automated_trading_engine.sql
+docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
+  -U postgres -d postgres \
+  < supabase/tests/bot_engine_local_assertions.sql
+
+run_reserve_replay() {
+  docker exec "$container" psql -X -U postgres -d postgres \
+    -v ON_ERROR_STOP=1 \
+    -c "BEGIN;
+        SET LOCAL ROLE authenticated;
+        SELECT set_config('request.jwt.claim.sub',
+          '81000000-0000-0000-0000-000000000002', true);
+        SELECT set_config('request.jwt.claims',
+          '{\"sub\":\"81000000-0000-0000-0000-000000000002\",\"role\":\"authenticated\",\"app_metadata\":{\"admin\":\"true\"}}',
+          true);
+        SELECT public.fund_trading_capital_reserve(
+          1, 'Concurrent retry', '82000000-0000-0000-0000-000000000008'
+        );
+        COMMIT;"
+}
+
+run_reserve_replay &
+first_reserve_replay=$!
+run_reserve_replay &
+second_reserve_replay=$!
+wait "$first_reserve_replay"
+wait "$second_reserve_replay"
+
+docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
+  -U postgres -d postgres <<'SQL'
+DO $assert_concurrent_reserve_replay$
+BEGIN
+  IF (SELECT balance FROM public.trading_capital_reserve
+      WHERE singleton) <> 986
+     OR (SELECT count(*) FROM public.trading_capital_reserve_ledger
+         WHERE action_id = '82000000-0000-0000-0000-000000000008') <> 1
+     OR (SELECT count(*) FROM public.subscription_action_events
+         WHERE action_id = '82000000-0000-0000-0000-000000000008') <> 1 THEN
+    RAISE EXCEPTION
+      'Concurrent reserve replay produced duplicate funding or ledger entries';
+  END IF;
+END;
+$assert_concurrent_reserve_replay$;
+SQL
+
 printf '%s\n' \
-  'Local accounting tests passed: auth.uid policy preflight, spoofed UID rejection, atomic credits/transfers, admin sends, authorization, sequential/concurrent idempotent replay, payload mismatch, insufficient balance, reciprocal locking, concurrent overspend; support request RLS and least-privilege assertions also passed.'
+  'Local accounting and subscription tests passed: auth.uid policy preflight, spoofed UID rejection, atomic credits/transfers, admin sends, authorization, sequential/concurrent idempotent replay, payload mismatch, insufficient balance, reciprocal locking, concurrent overspend, internal deposit references, subscription preference RLS, signup validation, admin approvals, renewals, downgrades, and capital preservation.'
