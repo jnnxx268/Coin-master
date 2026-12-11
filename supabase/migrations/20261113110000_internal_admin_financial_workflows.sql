@@ -828,7 +828,7 @@ BEGIN
   UPDATE public.transactions
   SET status = 'completed',
       amount = v_request.net_amount,
-      gross_amount = round(v_request.amount, 2),
+      gross_amount = v_request.amount,
       fee_amount = v_request.fee_amount,
       net_amount = v_request.net_amount
   WHERE request_kind = 'deposit' AND request_id = p_request_id;
@@ -924,7 +924,7 @@ BEGIN
 
   UPDATE public.transactions
   SET status = 'failed',
-      gross_amount = round(v_request.amount, 2),
+      gross_amount = v_request.amount,
       fee_amount = v_request.fee_amount,
       net_amount = v_request.net_amount
   WHERE request_kind = 'deposit' AND request_id = p_request_id;

@@ -14,14 +14,32 @@ import {
   formatNumber,
   getAuthenticationErrorMessage,
   getConversionEstimate,
+  convertAmountDenomination,
+  getDisplayDepositFeeDetails,
+  getDepositAssetPrecision,
+  normalizeDisplayAmountInput,
+  formatSupabaseError,
+  clearPasswordRecoveryCallbackFromUrl,
+  createPasswordRecoveryState,
   getDepositFeeDetails,
   getWithdrawalFeeDetails,
   getPasswordRecoveryFailureKind,
+  parsePasswordRecoveryState,
   getTransactionPageResult,
   getTransactionStatusPresentation,
+  SUPPORTED_ASSET_NETWORKS,
   normalizePlanKey,
+  PLAN_PRICES,
+  PLAN_TRADING_CAPITAL,
   resolveAppLocale,
 } from './product-utils.mjs';
+import {
+  COUNTRY_OPTIONS,
+  DISPLAY_CURRENCIES,
+  getCountryDefaultCurrency,
+  getCountryDefaultLanguage,
+  normalizeCountryCode,
+} from './locale-data.mjs';
 
 const translationSource = await readFile(
   new URL('./app-translations.js', import.meta.url),
@@ -42,23 +60,71 @@ test('plan selection persists, validates, and reaches signup metadata without bi
     setItem: (key, value) => savedValues.set(key, value),
   };
   const firstStore = createPlanSelectionStore(storage, 'selected-plan', {});
-  assert.equal(normalizePlanKey('active'), 'active');
+  assert.deepEqual(PLAN_PRICES, {
+    free: 0,
+    starter: 12,
+    pro: 29,
+    advanced: 59,
+  });
+  assert.deepEqual(PLAN_TRADING_CAPITAL, {
+    free: 5,
+    starter: 20,
+    pro: 55,
+    advanced: 180,
+  });
+  assert.equal(normalizePlanKey('active'), 'pro');
   assert.equal(normalizePlanKey('unlisted'), null);
   firstStore.select('active');
-  assert.equal(savedValues.get('selected-plan'), 'active');
+  assert.equal(savedValues.get('selected-plan'), 'pro');
   assert.equal(
     createPlanSelectionStore(storage, 'selected-plan', {}).getSnapshot(),
-    'active'
+    'pro'
   );
-  assert.deepEqual(buildSignupMetadata('Canada', 'French', 'advanced'), {
-    country: 'Canada',
+  assert.deepEqual(buildSignupMetadata({
+    firstName: 'Ada',
+    lastName: 'Lovelace',
+    username: 'ada_l',
+    dateOfBirth: '1990-12-10',
+    country: 'CA',
+    language: 'French',
+    currency: 'CAD',
+    selectedPlan: 'advanced',
+  }), {
+    first_name: 'Ada',
+    last_name: 'Lovelace',
+    username: 'ada_l',
+    date_of_birth: '1990-12-10',
+    country_code: 'CA',
     preferred_language: 'French',
+    currency_code: 'CAD',
     selected_plan: 'advanced',
   });
-  assert.deepEqual(buildSignupMetadata('Canada', 'French', null), {
+  assert.deepEqual(buildSignupMetadata({
+    firstName: 'Ada',
+    lastName: 'Lovelace',
+    username: 'ada_l',
+    dateOfBirth: '1990-12-10',
     country: 'Canada',
-    preferred_language: 'French',
+    language: 'English',
+    currency: 'USD',
+    selectedPlan: null,
+  }), {
+    first_name: 'Ada',
+    last_name: 'Lovelace',
+    username: 'ada_l',
+    date_of_birth: '1990-12-10',
+    country_code: 'CA',
+    preferred_language: 'English',
+    currency_code: 'USD',
   });
+});
+
+test('country and currency choices come from comprehensive ISO data', () => {
+  assert.ok(COUNTRY_OPTIONS.length > 240);
+  assert.ok(DISPLAY_CURRENCIES.length > 100);
+  assert.equal(normalizeCountryCode('Nigeria'), 'NG');
+  assert.equal(getCountryDefaultCurrency('NG'), 'NGN');
+  assert.equal(getCountryDefaultLanguage('FR'), 'French');
 });
 
 test('conversion estimate requires positive quantity and both valid prices', () => {
@@ -76,16 +142,16 @@ test('conversion estimate requires positive quantity and both valid prices', () 
   }
 });
 
-test('deposit fee uses cent rounding and credits the reconciled net amount', () => {
+test('deposit fees honor explicit rates and asset precision', () => {
   for (const [amount, feeAmount, netAmount] of [
     ['100', 7, 93],
     ['200', 14, 186],
     ['300', 21, 279],
     ['500', 35, 465],
     ['1000', 70, 930],
-    ['0.50', 0.04, 0.46],
+    ['0.50', 0.035, 0.465],
   ]) {
-    const details = getDepositFeeDetails(amount);
+    const details = getDepositFeeDetails(amount, 7);
     assert.deepEqual(details, {
       grossAmount: Number(amount),
       feeAmount,
@@ -96,9 +162,92 @@ test('deposit fee uses cent rounding and credits the reconciled net amount', () 
       details.feeAmount + details.netAmount
     );
   }
-  for (const amount of ['', '0', '-1', 'invalid', 'Infinity', '0.001']) {
-    assert.equal(getDepositFeeDetails(amount), null);
+  for (const amount of ['', '0', '-1', 'invalid', 'Infinity', '0.000000001']) {
+    assert.equal(getDepositFeeDetails(amount, 7), null);
   }
+  assert.deepEqual(getDepositFeeDetails('0.001', 7), {
+    grossAmount: 0.001,
+    feeAmount: 0.00007,
+    netAmount: 0.00093,
+  });
+  assert.deepEqual(getDepositFeeDetails('0.50', 7), {
+    grossAmount: 0.5,
+    feeAmount: 0.035,
+    netAmount: 0.465,
+  });
+  assert.equal(getDepositFeeDetails('1.00', null), null);
+  for (const rate of [-1, 100, '1.00001', 'invalid']) {
+    assert.equal(getDepositFeeDetails('1.00', rate), null);
+  }
+  assert.deepEqual(getDepositFeeDetails('1.000001', 10, 6), {
+    grossAmount: 1.000001,
+    feeAmount: 0.1,
+    netAmount: 0.900001,
+  });
+  assert.equal(getDepositFeeDetails('1.0000001', 10, 6), null);
+  assert.deepEqual(getDepositFeeDetails('0.000003', 50, 6), {
+    grossAmount: 0.000003,
+    feeAmount: 0.000002,
+    netAmount: 0.000001,
+  });
+});
+
+test('Supabase errors include code, message, details and hint', () => {
+  assert.equal(
+    formatSupabaseError({
+      code: '42501',
+      message: 'permission denied',
+      details: 'table transactions',
+      hint: 'Grant SELECT',
+    }),
+    '42501 - permission denied - table transactions - Grant SELECT',
+  );
+  assert.equal(formatSupabaseError({}, 'Request failed'), 'Request failed');
+});
+
+test('amount denomination conversion validates prices and keeps asset units independent', () => {
+  assert.equal(convertAmountDenomination('2', 'asset', 'display', 50000), 100000);
+  assert.equal(convertAmountDenomination('100000', 'display', 'asset', 50000), 2);
+  assert.equal(convertAmountDenomination('2', 'asset', 'asset', null), 2);
+  assert.equal(convertAmountDenomination('2', 'asset', 'display', 0), null);
+  assert.equal(convertAmountDenomination('invalid', 'display', 'asset', 50000), null);
+  assert.equal(convertAmountDenomination('0', 'asset', 'display', 50000), null);
+});
+
+test('display currency input preserves cents and computes the deposit fee', () => {
+  assert.equal(normalizeDisplayAmountInput('100'), '100.00');
+  assert.equal(normalizeDisplayAmountInput('100.0'), '100.00');
+  assert.equal(normalizeDisplayAmountInput('100.00'), '100.00');
+  assert.equal(normalizeDisplayAmountInput('100.123'), '100.123');
+  assert.equal(normalizeDisplayAmountInput(''), '');
+  assert.deepEqual(getDisplayDepositFeeDetails('100.00', 7), {
+    grossAmount: 100,
+    feeAmount: 7,
+    netAmount: 93,
+  });
+  assert.deepEqual(getDisplayDepositFeeDetails('0.50', 7), {
+    grossAmount: 0.5,
+    feeAmount: 0.04,
+    netAmount: 0.46,
+  });
+  assert.equal(getDisplayDepositFeeDetails('100.001', 7), null);
+  assert.equal(getDisplayDepositFeeDetails('100.00', null), null);
+});
+
+test('deposit pair support and precision match the active network set', () => {
+  assert.deepEqual(SUPPORTED_ASSET_NETWORKS, {
+    BTC: ['Bitcoin'],
+    ETH: ['Ethereum (ERC20)'],
+    USDT: ['TRON (TRC20)'],
+    USDC: ['Ethereum (ERC20)'],
+    LTC: ['Litecoin'],
+    BNB: ['BNB Smart Chain (BEP20)'],
+    SOL: ['Solana'],
+  });
+  assert.equal(getDepositAssetPrecision('USDT', 'TRON (TRC20)'), 6);
+  assert.equal(getDepositAssetPrecision('USDC', 'Ethereum (ERC20)'), 6);
+  assert.equal(getDepositAssetPrecision('USDT', 'Ethereum (ERC20)'), null);
+  assert.equal(getDepositAssetPrecision('USDC', 'Solana'), null);
 });
 
 test('withdrawals keep the full requested amount with no processing fee', () => {
@@ -109,9 +258,14 @@ test('withdrawals keep the full requested amount with no processing fee', () => 
       netAmount: Number(amount),
     });
   }
-  for (const amount of ['', '0', '-1', 'invalid', '1.001']) {
+  for (const amount of ['', '0', '-1', 'invalid', '1.000000001']) {
     assert.equal(getWithdrawalFeeDetails(amount), null);
   }
+  assert.deepEqual(getWithdrawalFeeDetails('1.001'), {
+    grossAmount: 1.001,
+    feeAmount: 0,
+    netAmount: 1.001,
+  });
 });
 
 test('number, asset, currency, and date formatting honor the selected locale', () => {
@@ -176,6 +330,11 @@ test('transaction status presentation preserves status distinctions and aliases'
   assert.equal(getTransactionStatusPresentation('failed').label, 'failed');
   assert.equal(getTransactionStatusPresentation('complete').label, 'completed');
   assert.equal(getTransactionStatusPresentation('in-review').label, 'in review');
+  const pendingDeposit = getTransactionStatusPresentation('pending', {
+    pendingDeposit: true,
+  });
+  assert.equal(pendingDeposit.label, 'Processing');
+  assert.match(pendingDeposit.className, /blue/);
   assert.notEqual(
     getTransactionStatusPresentation('pending').className,
     getTransactionStatusPresentation('completed').className
@@ -211,6 +370,57 @@ test('authentication errors and reset-link states remain distinguishable', () =>
     getPasswordRecoveryFailureKind('https://coinmaster.invalid/'),
     null
   );
+});
+
+test('password recovery callback errors are removed without dropping unrelated URL state', () => {
+  assert.equal(
+    clearPasswordRecoveryCallbackFromUrl(
+      'https://coinmaster.invalid/auth?error_code=otp_expired&tab=login#section'
+    ),
+    'https://coinmaster.invalid/auth?tab=login#section'
+  );
+  assert.equal(
+    clearPasswordRecoveryCallbackFromUrl(
+      'https://coinmaster.invalid/auth?next=%2Faccount#access_token=secret&type=recovery&view=reset'
+    ),
+    'https://coinmaster.invalid/auth?next=%2Faccount#view=reset'
+  );
+  assert.equal(
+    clearPasswordRecoveryCallbackFromUrl(
+      'https://coinmaster.invalid/auth?tab=login#/account'
+    ),
+    'https://coinmaster.invalid/auth?tab=login#/account'
+  );
+  assert.equal(
+    clearPasswordRecoveryCallbackFromUrl(
+      'https://coinmaster.invalid/auth?type=account'
+    ),
+    'https://coinmaster.invalid/auth?type=account'
+  );
+});
+
+test('password recovery state is bounded, user-scoped, and refresh-safe', () => {
+  const now = 1_000_000;
+  const state = createPasswordRecoveryState(
+    'user-1',
+    (now + 90 * 60 * 1000) / 1000,
+    now
+  );
+
+  assert.equal(state.expiresAt, now + 60 * 60 * 1000);
+  assert.deepEqual(
+    parsePasswordRecoveryState(JSON.stringify(state), 'user-1', now + 1),
+    state
+  );
+  assert.equal(
+    parsePasswordRecoveryState(JSON.stringify(state), 'user-2', now + 1),
+    null
+  );
+  assert.equal(
+    parsePasswordRecoveryState(JSON.stringify(state), 'user-1', state.expiresAt),
+    null
+  );
+  assert.equal(createPasswordRecoveryState('user-1', now / 1000, now), null);
 });
 
 test('new product strings are translated consistently in all five languages', () => {

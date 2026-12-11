@@ -1,0 +1,75 @@
+name: CoinMaster automated bot engine
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: "Reason for the manual engine run"
+        required: false
+        default: "Manual verification"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coinmaster-bot-engine
+  cancel-in-progress: false
+
+jobs:
+  engine-tick:
+    name: Process internal bot positions
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validate deployment secrets
+        shell: bash
+        env:
+          ENGINE_URL: ${{ secrets.COINMASTER_ENGINE_URL }}
+          ENGINE_SECRET: ${{ secrets.COINMASTER_ENGINE_SECRET }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${ENGINE_URL}" || -z "${ENGINE_SECRET}" ]]; then
+            echo "::error::Set COINMASTER_ENGINE_URL and COINMASTER_ENGINE_SECRET in GitHub Actions Secrets."
+            exit 1
+          fi
+          if [[ ! "${ENGINE_URL}" =~ ^https://[^/]+/?$ ]]; then
+            echo "::error::COINMASTER_ENGINE_URL must be an HTTPS deployment origin without a path."
+            exit 1
+          fi
+          echo "::add-mask::${ENGINE_SECRET}"
+          echo "Deployment URL and engine secret are configured."
+
+      - name: Invoke server-side engine
+        shell: bash
+        env:
+          ENGINE_URL: ${{ secrets.COINMASTER_ENGINE_URL }}
+          ENGINE_SECRET: ${{ secrets.COINMASTER_ENGINE_SECRET }}
+        run: |
+          set -euo pipefail
+
+          echo "::add-mask::${ENGINE_SECRET}"
+          echo "Started at: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          echo "Trigger: ${{ github.event_name }}"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "Reason: ${{ inputs.reason }}"
+          fi
+
+          response="$(
+            curl --fail-with-body --silent --show-error \
+              --max-time 180 --retry 2 --retry-all-errors \
+              --request POST \
+              --header "x-engine-secret: ${ENGINE_SECRET}" \
+              --header "content-type: application/json" \
+              --data '{}' \
+              "${ENGINE_URL}/api/trading/engine"
+          )"
+
+          if ! jq -e '.success == true' >/dev/null <<<"${response}"; then
+            echo "::error::Engine endpoint returned an unexpected response."
+            exit 1
+          fi
+          jq -r '"Engine tick succeeded; assets processed: \(.coins_processed), assets skipped: \(.coins_skipped), hourly history available: \(.coins_with_hourly_history)."' <<<"${response}"
+          echo "Completed at: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"

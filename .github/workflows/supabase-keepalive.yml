@@ -1,0 +1,76 @@
+name: Supabase keepalive
+
+on:
+  schedule:
+    - cron: "0 */12 * * *"
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: "Reason for the manual keepalive run"
+        required: false
+        default: "Manual verification"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: supabase-keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    name: Run harmless Supabase query
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    env:
+      SUPABASE_DB_CONNECTION_STRING: ${{ secrets.SUPABASE_DB_CONNECTION_STRING }}
+
+    steps:
+      - name: Validate secret
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${SUPABASE_DB_CONNECTION_STRING}" ]]; then
+            echo "::error::SUPABASE_DB_CONNECTION_STRING is not configured in GitHub Secrets."
+            exit 1
+          fi
+
+          echo "::add-mask::${SUPABASE_DB_CONNECTION_STRING}"
+          echo "Supabase keepalive credential is configured."
+
+      - name: Install PostgreSQL client
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client
+
+      - name: Run harmless database query
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "::add-mask::${SUPABASE_DB_CONNECTION_STRING}"
+          echo "Started at: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          echo "Trigger: ${{ github.event_name }}"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "Reason: ${{ inputs.reason }}"
+          fi
+
+          result="$(
+            psql "${SUPABASE_DB_CONNECTION_STRING}" \
+              --set=ON_ERROR_STOP=1 \
+              --no-password \
+              --tuples-only \
+              --command="SET statement_timeout = '10s'; SELECT 1 AS harmless_keepalive_probe;"
+          )"
+
+          if [[ "${result//[[:space:]]/}" != "1" ]]; then
+            echo "::error::Unexpected keepalive probe result."
+            exit 1
+          fi
+
+          echo "Database response: 1"
+          echo "Completed at: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"

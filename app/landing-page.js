@@ -25,40 +25,14 @@ import {
 import { translateAppText } from './app-translations';
 import {
   PLAN_PRICES,
+  PLAN_TRADING_CAPITAL,
   formatCurrency,
   formatNumber,
   resolveAppLocale,
 } from './product-utils.mjs';
+import { COUNTRY_OPTIONS } from './locale-data.mjs';
 
-export const COUNTRY_OPTIONS = [
-  'Argentina',
-  'Brazil',
-  'Canada',
-  'Chile',
-  'China',
-  'Colombia',
-  'Costa Rica',
-  'Dominican Republic',
-  'France',
-  'Germany',
-  'Ghana',
-  'India',
-  'Italy',
-  'Jamaica',
-  'Japan',
-  'Mexico',
-  'Netherlands',
-  'Nigeria',
-  'Other / not listed',
-  'Panama',
-  'Peru',
-  'Singapore',
-  'South Korea',
-  'Spain',
-  'Switzerland',
-  'United Kingdom',
-  'United States',
-];
+export { COUNTRY_OPTIONS } from './locale-data.mjs';
 
 export const LANDING_LANGUAGES = [
   { value: 'English', locale: 'en', label: 'English' },
@@ -235,12 +209,15 @@ const translations = {
     plansLabel: 'Accounts for your goals',
     plansTitle: 'Choose your way to get started.',
     plansBody: 'Start with the essentials, then choose a workspace with more room for your routine.',
+    planFree: 'Free',
+    planFreeBody: 'A free account with trading capital to explore the platform.',
     planStarter: 'Starter',
     planStarterBody: 'A straightforward introduction to your digital asset portfolio.',
-    planActive: 'Active',
-    planActiveBody: 'More tools for regular market research and portfolio tracking.',
+    planPro: 'Pro',
+    planProBody: 'More tools for regular market research and trading.',
     planAdvanced: 'Advanced',
     planAdvancedBody: 'A full-featured workspace for experienced market participants.',
+    planCapital: 'Trading capital',
     monthly: '/ month',
     planFeatureBasics: 'Portfolio dashboard',
     planFeatureMarkets: 'Market overview',
@@ -345,12 +322,15 @@ const translations = {
     plansLabel: 'Des comptes adaptés à vos objectifs',
     plansTitle: 'Choisissez votre façon de commencer.',
     plansBody: 'Commencez avec l’essentiel, puis choisissez un espace plus complet selon vos habitudes.',
+    planFree: 'Gratuit',
+    planFreeBody: 'Un compte gratuit avec du capital de trading pour découvrir la plateforme.',
     planStarter: 'Essentiel',
     planStarterBody: 'Une première approche simple de votre portefeuille d’actifs numériques.',
-    planActive: 'Actif',
-    planActiveBody: 'Plus d’outils pour suivre régulièrement les marchés et votre portefeuille.',
+    planPro: 'Pro',
+    planProBody: 'Plus d’outils pour suivre les marchés et trader régulièrement.',
     planAdvanced: 'Avancé',
     planAdvancedBody: 'Un espace complet pour les participants expérimentés des marchés.',
+    planCapital: 'Capital de trading',
     monthly: '/ mois',
     planFeatureBasics: 'Tableau de portefeuille',
     planFeatureMarkets: 'Aperçu des marchés',
@@ -455,12 +435,15 @@ const translations = {
     plansLabel: 'Cuentas para tus objetivos',
     plansTitle: 'Elige cómo quieres comenzar.',
     plansBody: 'Empieza con lo esencial y elige más herramientas según tu rutina.',
+    planFree: 'Gratis',
+    planFreeBody: 'Una cuenta gratuita con capital de trading para explorar la plataforma.',
     planStarter: 'Inicial',
     planStarterBody: 'Una introducción sencilla a tu portafolio de activos digitales.',
-    planActive: 'Activo',
-    planActiveBody: 'Más herramientas para investigar mercados y seguir tu portafolio.',
+    planPro: 'Pro',
+    planProBody: 'Más herramientas para seguir los mercados y hacer trading regularmente.',
     planAdvanced: 'Avanzado',
     planAdvancedBody: 'Un espacio completo para participantes con experiencia.',
+    planCapital: 'Capital de trading',
     monthly: '/ mes',
     planFeatureBasics: 'Panel del portafolio',
     planFeatureMarkets: 'Resumen del mercado',
@@ -565,12 +548,15 @@ const translations = {
     plansLabel: 'Contas para seus objetivos',
     plansTitle: 'Escolha como começar.',
     plansBody: 'Comece com o essencial e escolha mais recursos conforme sua rotina.',
+    planFree: 'Grátis',
+    planFreeBody: 'Uma conta gratuita com capital de trading para explorar a plataforma.',
     planStarter: 'Inicial',
     planStarterBody: 'Uma introdução simples ao seu portfólio de ativos digitais.',
-    planActive: 'Ativo',
-    planActiveBody: 'Mais ferramentas para pesquisar mercados e acompanhar seu portfólio.',
+    planPro: 'Pro',
+    planProBody: 'Mais ferramentas para acompanhar os mercados e fazer trading regularmente.',
     planAdvanced: 'Avançado',
     planAdvancedBody: 'Um espaço completo para participantes experientes do mercado.',
+    planCapital: 'Capital de trading',
     monthly: '/ mês',
     planFeatureBasics: 'Painel do portfólio',
     planFeatureMarkets: 'Visão geral do mercado',
@@ -675,12 +661,15 @@ const translations = {
     plansLabel: 'Konten passend zu Ihren Zielen',
     plansTitle: 'Wählen Sie Ihren Einstieg.',
     plansBody: 'Beginnen Sie mit den Grundlagen und erweitern Sie Ihren Arbeitsbereich nach Bedarf.',
+    planFree: 'Kostenlos',
+    planFreeBody: 'Ein kostenloses Konto mit Tradingkapital, um die Plattform zu entdecken.',
     planStarter: 'Starter',
     planStarterBody: 'Ein unkomplizierter Einstieg in Ihr digitales Asset-Portfolio.',
-    planActive: 'Aktiv',
-    planActiveBody: 'Mehr Tools für regelmäßige Marktanalysen und Portfolio-Tracking.',
+    planPro: 'Pro',
+    planProBody: 'Mehr Tools für regelmäßige Marktanalysen und Trading.',
     planAdvanced: 'Erweitert',
     planAdvancedBody: 'Ein umfassender Arbeitsbereich für erfahrene Marktteilnehmer.',
+    planCapital: 'Tradingkapital',
     monthly: '/ Monat',
     planFeatureBasics: 'Portfolio-Dashboard',
     planFeatureMarkets: 'Marktübersicht',
@@ -743,14 +732,23 @@ const marketPreview = [
 
 export const PLAN_OPTIONS = [
   {
-    key: 'starter',
-    price: PLAN_PRICES.starter,
+    key: 'free',
+    price: PLAN_PRICES.free,
+    capital: PLAN_TRADING_CAPITAL.free,
     icon: Wallet,
     features: ['planFeatureBasics', 'planFeatureMarkets', 'planFeatureWallet'],
   },
   {
-    key: 'active',
-    price: PLAN_PRICES.active,
+    key: 'starter',
+    price: PLAN_PRICES.starter,
+    capital: PLAN_TRADING_CAPITAL.starter,
+    icon: Wallet,
+    features: ['planFeatureBasics', 'planFeatureMarkets', 'planFeatureWallet'],
+  },
+  {
+    key: 'pro',
+    price: PLAN_PRICES.pro,
+    capital: PLAN_TRADING_CAPITAL.pro,
     icon: TrendingUp,
     features: ['planFeatureBasics', 'planFeatureMarkets', 'planFeatureWallet', 'planFeatureAlerts', 'planFeatureResearch'],
     popular: true,
@@ -758,6 +756,7 @@ export const PLAN_OPTIONS = [
   {
     key: 'advanced',
     price: PLAN_PRICES.advanced,
+    capital: PLAN_TRADING_CAPITAL.advanced,
     icon: Sparkles,
     features: ['planFeatureBasics', 'planFeatureMarkets', 'planFeatureWallet', 'planFeatureAlerts', 'planFeatureResearch', 'planFeaturePriority'],
   },
@@ -794,8 +793,9 @@ function RegionLanguageControls({
           value={country}
           onChange={(event) => onCountryChange(event.target.value)}
         >
-          {COUNTRY_OPTIONS.map((option) => (
-            <option key={option} value={option}>{translateAppText(language, option)}</option>
+          <option value="">{translateAppText(language, 'Select country')}</option>
+          {COUNTRY_OPTIONS.map(({ code, name }) => (
+            <option key={code} value={code}>{translateAppText(language, name)}</option>
           ))}
         </select>
         <ChevronDown aria-hidden="true" size={13} />
@@ -1178,7 +1178,7 @@ export default function LandingPage({
           <h2 className="landing-section-title mt-4">{t('plansTitle')}</h2>
           <p className="mt-4 text-sm leading-7 text-slate-400 sm:text-base">{t('plansBody')}</p>
         </div>
-        <div className="mt-14 grid items-stretch gap-4 lg:grid-cols-3">
+        <div className="mt-14 grid items-stretch gap-4 lg:grid-cols-2 xl:grid-cols-4">
           {PLAN_OPTIONS.map((plan) => {
             const Icon = plan.icon;
             const title = t(`plan${plan.key[0].toUpperCase()}${plan.key.slice(1)}`);
@@ -1197,6 +1197,9 @@ export default function LandingPage({
                   </span>
                   <span className="text-xs text-slate-500">{t('monthly')}</span>
                 </div>
+                <p className="mt-2 text-xs text-slate-400">
+                  {t('planCapital')}: {formatCurrency(plan.capital, 'USD', locale)}
+                </p>
                 <button type="button" onClick={() => beginSignup(plan.key)} className={plan.popular ? 'landing-primary-button mt-6 w-full' : 'landing-plan-button mt-6 w-full'}>
                   {t('planChoose').replace('{plan}', title)} <ArrowRight size={15} />
                 </button>

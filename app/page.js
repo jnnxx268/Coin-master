@@ -34,15 +34,25 @@ import {
   ArrowRight,
   Copy,
   Check,
+  Search,
 } from "lucide-react";
 import LandingPage, {
   COUNTRY_OPTIONS,
   LANDING_LANGUAGES,
 } from "./landing-page";
+import {
+  DISPLAY_CURRENCIES,
+  DISPLAY_CURRENCY_OPTIONS,
+  getCountryDefaultCurrency,
+  getCountryDefaultLanguage,
+  getCountryName,
+  normalizeCountryCode,
+} from "./locale-data.mjs";
 import { translateAppText } from "./app-translations";
 import useAccessibleDialog from "./use-accessible-dialog";
 import {
   PLAN_PRICES,
+  PLAN_TRADING_CAPITAL,
   createPlanSelectionStore,
   buildSignupMetadata,
   buildTransactionCursorFilter,
@@ -53,14 +63,23 @@ import {
   formatDateTime as formatDateTimeValue,
   formatFinancialAmount as formatFinancialAmountValue,
   formatNumber,
+  formatSupabaseError,
   getAuthenticationErrorMessage,
   getConversionEstimate,
   getDepositFeeDetails,
   getWithdrawalFeeDetails,
   getPasswordRecoveryFailureKind,
+  clearPasswordRecoveryCallbackFromUrl,
+  createPasswordRecoveryState,
+  parsePasswordRecoveryState,
   getTransactionPageResult,
   getTransactionStatusPresentation,
+  convertAmountDenomination,
+  getDepositAssetPrecision,
+  getDisplayDepositFeeDetails,
+  normalizeDisplayAmountInput,
   resolveAppLocale,
+  SUPPORTED_ASSET_NETWORKS,
 } from "./product-utils.mjs";
 
 // Initialize Supabase Client
@@ -68,15 +87,22 @@ const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
 const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
 const supabase =
   supabaseUrl && supabaseAnonKey
-    ? createClient(supabaseUrl, supabaseAnonKey)
+    ? createClient(supabaseUrl, supabaseAnonKey, {
+        auth: {
+          flowType: "pkce",
+          persistSession: true,
+          autoRefreshToken: true,
+          detectSessionInUrl: true,
+        },
+      })
     : null;
 
-const DISPLAY_CURRENCIES = ["USD", "EUR", "GBP", "CAD", "GHS", "NGN"];
 const DISPLAY_CURRENCY_STORAGE_KEY = "coinmaster.display-currency";
 const WATCHLIST_STORAGE_KEY = "coinmaster.watchlist-alerts";
 const ACTIVE_TAB_STORAGE_KEY = "coinmaster.active-tab";
 const LANDING_PREFERENCES_STORAGE_KEY = "coinmaster.landing-preferences";
 const SELECTED_PLAN_STORAGE_KEY = "coinmaster.selected-plan";
+const PASSWORD_RECOVERY_STATE_STORAGE_KEY = "coinmaster.password-recovery";
 const TRANSACTION_PAGE_SIZE = 20;
 const KNOWN_TRANSACTION_TYPES = [
   "admin_credit",
@@ -92,18 +118,19 @@ const SUPPORT_CATEGORIES = [
   "security",
   "other",
 ];
-const WITHDRAWAL_NETWORKS = {
-  BTC: ["Bitcoin"],
-  ETH: ["Ethereum (ERC20)"],
-  USDT: ["TRON (TRC20)", "Ethereum (ERC20)"],
-  USDC: ["Ethereum (ERC20)", "Solana"],
-  LTC: ["Litecoin"],
-  BNB: ["BNB Smart Chain (BEP20)"],
-  SOL: ["Solana"],
+const WITHDRAWAL_NETWORKS = SUPPORTED_ASSET_NETWORKS;
+const getDateInputToday = () => {
+  const date = new Date();
+  return [
+    date.getFullYear(),
+    String(date.getMonth() + 1).padStart(2, "0"),
+    String(date.getDate()).padStart(2, "0"),
+  ].join("-");
 };
 const DEFAULT_LANDING_PREFERENCES = JSON.stringify({
-  country: "Nigeria",
+  country: "",
   language: "English",
+  currency: "USD",
 });
 let landingPreferencesSnapshot = DEFAULT_LANDING_PREFERENCES;
 let landingPreferencesInitialized = false;
@@ -124,15 +151,27 @@ const getLandingPreferencesSnapshot = () => {
       );
       if (savedPreferences) {
         const preferences = JSON.parse(savedPreferences);
+        const country = normalizeCountryCode(
+          preferences.country_code || preferences.country,
+        );
+        const savedCurrency =
+          preferences.currency_code ||
+          preferences.currency ||
+          globalThis.localStorage.getItem(DISPLAY_CURRENCY_STORAGE_KEY);
         landingPreferencesSnapshot = JSON.stringify({
-          country: COUNTRY_OPTIONS.includes(preferences.country)
-            ? preferences.country
-            : "Nigeria",
+          country,
           language: LANDING_LANGUAGES.some(
             (language) => language.value === preferences.language,
           )
             ? preferences.language
-            : "English",
+            : country
+              ? getCountryDefaultLanguage(country)
+              : "English",
+          currency: DISPLAY_CURRENCIES.includes(savedCurrency)
+            ? savedCurrency
+            : country
+              ? getCountryDefaultCurrency(country)
+              : "USD",
         });
       }
     } catch (err) {
@@ -159,30 +198,48 @@ const subscribeToLandingPreferences = (listener) => {
   };
 };
 
-const saveLandingPreferences = (country, language) => {
-  landingPreferencesSnapshot = JSON.stringify({ country, language });
+const saveLandingPreferences = (country, language, currency) => {
+  landingPreferencesSnapshot = JSON.stringify({ country, language, currency });
   landingPreferencesInitialized = true;
   landingPreferencesListeners.forEach((listener) => listener());
   globalThis.localStorage.setItem(
     LANDING_PREFERENCES_STORAGE_KEY,
     landingPreferencesSnapshot,
   );
+  globalThis.localStorage.setItem(DISPLAY_CURRENCY_STORAGE_KEY, currency);
 };
 const APP_SECTION_IDS = [
   "dashboard",
   "wallet",
   "markets",
   "trade",
+  "bot",
   "transaction-history",
   "investments",
   "mining",
   "watchlist",
   "portfolio",
+  "settings",
   "support",
   "backend",
 ];
 const PRICE_REFRESH_INTERVAL_MS = 60_000;
 const COINGECKO_PRICE_URL = "https://api.coingecko.com/api/v3/simple/price";
+const COINGECKO_CURRENCIES_URL =
+  "https://api.coingecko.com/api/v3/simple/supported_vs_currencies";
+const COINGECKO_MARKETS_URL = "https://api.coingecko.com/api/v3/coins/markets";
+const COINGECKO_GLOBAL_URL = "https://api.coingecko.com/api/v3/global";
+const COINGECKO_MARKET_CHART_URL =
+  "https://api.coingecko.com/api/v3/coins";
+const BOT_CONFIG_DEFAULTS = Object.freeze({
+  fast_ema_period: "9",
+  slow_ema_period: "21",
+  stop_loss_pct: "2",
+  take_profit_pct: "4",
+  risk_per_trade_pct: "1",
+  daily_loss_pause_pct: "3",
+  abnormal_move_pct: "10",
+});
 const PRICED_CRYPTO_ASSETS = [
   { id: "bitcoin", symbol: "BTC", name: "Bitcoin" },
   { id: "ethereum", symbol: "ETH", name: "Ethereum" },
@@ -193,8 +250,14 @@ const PRICED_CRYPTO_ASSETS = [
   { id: "solana", symbol: "SOL", name: "Solana" },
 ];
 
-const renderTransactionStatusBadge = (status, translate) => {
-  const presentation = getTransactionStatusPresentation(status);
+const renderTransactionStatusBadge = (
+  status,
+  translate,
+  isPendingDeposit = false,
+) => {
+  const presentation = getTransactionStatusPresentation(status, {
+    pendingDeposit: isPendingDeposit,
+  });
   return (
     <span className={presentation.className}>
       {translate(presentation.label)}
@@ -378,7 +441,7 @@ const loadTransactionPage = async (
   let query = requireSupabaseClient()
     .from("transactions")
     .select(
-      "id, user_id, type, amount, currency, status, created_at, gross_amount, fee_amount, net_amount",
+      "id, user_id, type, amount, currency, status, created_at, gross_amount, fee_amount, net_amount, request_kind, request_id",
     )
     .eq("user_id", userId)
     .order("created_at", { ascending: false })
@@ -411,10 +474,53 @@ const loadAccountActivity = async (userId, typeFilter = "all") => {
     loadTransactionPage(userId, null, typeFilter),
     client
       .from("notifications")
-      .select("id, user_id, title, message, created_at")
+      .select("id, user_id, title, message, created_at, read_at")
       .eq("user_id", userId)
       .order("created_at", { ascending: false }),
   ]);
+
+  if (!transactionsResult.error) {
+    const depositRequestIds = (transactionsResult.data || [])
+      .filter(
+        (transaction) =>
+          transaction.request_kind === "deposit" && transaction.request_id,
+      )
+      .map((transaction) => transaction.request_id);
+    if (depositRequestIds.length) {
+      const { data: depositRequests, error: depositRequestsError } =
+        await client
+          .from("deposit_requests")
+          .select("id, network, destination_address, fee_percent")
+          .eq("user_id", userId)
+          .in("id", depositRequestIds);
+      if (depositRequestsError) {
+        return {
+          transactionsResult: {
+            ...transactionsResult,
+            error: depositRequestsError,
+          },
+          notificationsResult,
+        };
+      }
+
+      const depositDetailsById = new Map(
+        (depositRequests || []).map((request) => [request.id, request]),
+      );
+      transactionsResult.data = (transactionsResult.data || []).map(
+        (transaction) => {
+          const depositDetails = depositDetailsById.get(
+            transaction.request_id,
+          );
+          return {
+            ...transaction,
+            network: depositDetails?.network || null,
+            destination_address: depositDetails?.destination_address || null,
+            fee_percent: depositDetails?.fee_percent ?? null,
+          };
+        },
+      );
+    }
+  }
 
   return { transactionsResult, notificationsResult };
 };
@@ -435,6 +541,188 @@ const fingerprintTransferPayload = async (payload) => {
     .join("");
 };
 
+const formatInputAmount = (amount) =>
+  Number.isFinite(amount)
+    ? amount
+        .toFixed(8)
+        .replace(/(\.\d*?[1-9])0+$|\.0+$/, "$1")
+    : "";
+
+const formatDisplayInputAmount = (amount) =>
+  Number.isFinite(amount)
+    ? amount.toLocaleString("en-US", {
+        useGrouping: false,
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      })
+    : "";
+
+const AssetAmountEntry = ({
+  id,
+  label,
+  asset,
+  assetPrecision,
+  displayCurrency,
+  assetPrice,
+  amount,
+  onAmountChange,
+  onDisplayAmountChange,
+  onDenominationChange,
+  translate,
+  className,
+}) => {
+  const [denomination, setDenomination] = useState("asset");
+  const [draftValue, setDraftValue] = useState(amount || "");
+  const inputValue = draftValue;
+
+  const handleInputChange = (value) => {
+    setDraftValue(value);
+    if (!value.trim()) {
+      onAmountChange("");
+      onDisplayAmountChange?.("");
+      return;
+    }
+    if (denomination === "asset") {
+      onAmountChange(value);
+      const displayAmount =
+        convertAmountDenomination(
+          value,
+          "asset",
+          "display",
+          assetPrice,
+        );
+      onDisplayAmountChange?.(
+        displayAmount === null
+          ? ""
+          : formatDisplayInputAmount(displayAmount),
+      );
+      return;
+    }
+
+    const convertedAmount = convertAmountDenomination(
+      value,
+      "display",
+      "asset",
+      assetPrice,
+    );
+    const roundedAmount =
+      convertedAmount === null
+        ? ""
+        : formatInputAmount(Number(convertedAmount.toFixed(assetPrecision)));
+    onAmountChange(roundedAmount);
+    onDisplayAmountChange?.(value);
+  };
+
+  const handleDenominationChange = (nextDenomination) => {
+    if (!inputValue.trim()) {
+      setDenomination(nextDenomination);
+      setDraftValue("");
+      onDenominationChange?.(nextDenomination);
+      return;
+    }
+
+    const convertedAmount = convertAmountDenomination(
+      inputValue,
+      denomination,
+      "asset",
+      assetPrice,
+    );
+    if (convertedAmount === null) return;
+
+    const assetAmount =
+      denomination === "asset"
+        ? inputValue
+        : formatInputAmount(Number(convertedAmount.toFixed(assetPrecision)));
+    setDenomination(nextDenomination);
+    if (nextDenomination === "asset") {
+      setDraftValue(assetAmount);
+      onDisplayAmountChange?.(
+        formatDisplayInputAmount(
+          Number(assetAmount) * assetPrice,
+        ),
+      );
+    } else {
+      const displayAmount =
+        formatDisplayInputAmount(Number(assetAmount) * assetPrice);
+      setDraftValue(displayAmount);
+      onDisplayAmountChange?.(displayAmount);
+    }
+    onAmountChange(assetAmount);
+    onDenominationChange?.(nextDenomination);
+  };
+
+  const assetAmount = (() => {
+    if (denomination === "asset") return Number(inputValue);
+    const convertedAmount = convertAmountDenomination(
+      inputValue,
+      "display",
+      "asset",
+      assetPrice,
+    );
+    return convertedAmount === null
+      ? null
+      : Number(convertedAmount.toFixed(assetPrecision));
+  })();
+  const equivalentAmount =
+    denomination === "asset"
+      ? convertAmountDenomination(
+          inputValue,
+          "asset",
+          "display",
+          assetPrice,
+        )
+      : assetAmount;
+
+  return (
+    <div>
+      <label htmlFor={id} className="block text-xs text-zinc-400">
+        {translate(label)}
+      </label>
+      <div className="mt-1 flex gap-2">
+        <input
+          id={id}
+          type="text"
+          pattern="[0-9]*([.,][0-9]*)?"
+          inputMode="decimal"
+          required
+          value={inputValue}
+          onChange={(event) => handleInputChange(event.target.value)}
+          onBlur={() => {
+            if (denomination === "display") {
+              const normalized = normalizeDisplayAmountInput(inputValue);
+              setDraftValue(normalized);
+              onDisplayAmountChange?.(normalized);
+            }
+          }}
+          placeholder="0"
+          className={className}
+        />
+        <label className="sr-only" htmlFor={`${id}-denomination`}>
+          {translate("Amount denomination")}
+        </label>
+        <select
+          id={`${id}-denomination`}
+          value={denomination}
+          onChange={(event) =>
+            handleDenominationChange(event.target.value)
+          }
+          className="shrink-0 rounded-lg border border-zinc-700 bg-zinc-900 px-2 text-xs text-zinc-200"
+        >
+          <option value="asset">{asset}</option>
+          <option value="display">{displayCurrency}</option>
+        </select>
+      </div>
+      <p className="mt-1 text-[10px] text-zinc-500" aria-live="polite">
+        {Number.isFinite(equivalentAmount) && equivalentAmount > 0
+          ? denomination === "asset"
+            ? `${translate("Equivalent amount")}: ${translate(displayCurrency)} ${formatInputAmount(equivalentAmount)}`
+            : `${translate("Equivalent amount")}: ${formatInputAmount(assetAmount)} ${asset}`
+          : translate("Price unavailable")}
+      </p>
+    </div>
+  );
+};
+
 export default function CoinMasterApp() {
   // Onboarding & Auth Flow States
   // Steps: 'landing' -> 'country-lang' -> 'auth' -> 'app'
@@ -444,9 +732,11 @@ export default function CoinMasterApp() {
     getLandingPreferencesSnapshot,
     () => DEFAULT_LANDING_PREFERENCES,
   );
-  const { country: selectedCountry, language: selectedLanguage } = JSON.parse(
-    landingPreferencesJson,
-  );
+  const {
+    country: selectedCountry,
+    language: selectedLanguage,
+    currency: selectedCurrency,
+  } = JSON.parse(landingPreferencesJson);
   const tx = (text) => translateAppText(selectedLanguage, text);
   const selectedPlan = useSyncExternalStore(
     selectedPlanStore.subscribe,
@@ -472,6 +762,10 @@ export default function CoinMasterApp() {
   const [authEmail, setAuthEmail] = useState("");
   const [authPassword, setAuthPassword] = useState("");
   const [authPasswordConfirmation, setAuthPasswordConfirmation] = useState("");
+  const [authFirstName, setAuthFirstName] = useState("");
+  const [authLastName, setAuthLastName] = useState("");
+  const [authUsername, setAuthUsername] = useState("");
+  const [authDateOfBirth, setAuthDateOfBirth] = useState("");
   const [authError, setAuthError] = useState("");
   const [authSuccess, setAuthSuccess] = useState("");
   const [authLoading, setAuthLoading] = useState(false);
@@ -481,6 +775,7 @@ export default function CoinMasterApp() {
   const [user, setUser] = useState(null);
   const [userLoading, setUserLoading] = useState(true);
   const [authSessionError, setAuthSessionError] = useState("");
+  const [recoverySessionValid, setRecoverySessionValid] = useState(false);
   const currentUserIdRef = useRef(null);
   const transactionPageRequestVersionRef = useRef(0);
   const authEventVersionRef = useRef(0);
@@ -500,6 +795,7 @@ export default function CoinMasterApp() {
 
   // Database Data States
   const [transactions, setTransactions] = useState([]);
+  const [depositPollingUserId, setDepositPollingUserId] = useState(null);
   const [notifications, setNotifications] = useState([]);
   const [transactionsLoading, setTransactionsLoading] = useState(false);
   const [transactionsLoadingMore, setTransactionsLoadingMore] = useState(false);
@@ -522,6 +818,10 @@ export default function CoinMasterApp() {
   const [supportSuccess, setSupportSuccess] = useState("");
   const [supportError, setSupportError] = useState("");
   const [depositAsset, setDepositAsset] = useState("BTC");
+  const [depositNetwork, setDepositNetwork] = useState(
+    WITHDRAWAL_NETWORKS.BTC[0],
+  );
+  const [depositReferenceAddress, setDepositReferenceAddress] = useState("");
   const [depositSubmitting, setDepositSubmitting] = useState(false);
 
   // Wallet balances are loaded for the signed-in user from Supabase.
@@ -529,13 +829,68 @@ export default function CoinMasterApp() {
   const [walletLoading, setWalletLoading] = useState(false);
   const [walletError, setWalletError] = useState("");
   const [cryptoPrices, setCryptoPrices] = useState({});
+  const [priceCurrencyCodes, setPriceCurrencyCodes] = useState([]);
   const [priceLoading, setPriceLoading] = useState(false);
   const [priceError, setPriceError] = useState("");
   const [pricesUpdatedAt, setPricesUpdatedAt] = useState(null);
   const [displayCurrency, setDisplayCurrency] = useState("USD");
-  const currencyPreferenceLoadedRef = useRef(false);
-  const [currencyPreferenceError, setCurrencyPreferenceError] = useState("");
   const [priceRefreshKey, setPriceRefreshKey] = useState(0);
+  const [marketCoins, setMarketCoins] = useState([]);
+  const [marketGlobal, setMarketGlobal] = useState(null);
+  const [marketLoading, setMarketLoading] = useState(false);
+  const [marketError, setMarketError] = useState("");
+  const [marketRefreshKey, setMarketRefreshKey] = useState(0);
+  const [marketSearch, setMarketSearch] = useState("");
+  const [marketFilter, setMarketFilter] = useState("all");
+  const [marketSort, setMarketSort] = useState("market_cap_desc");
+  const [selectedMarketCoin, setSelectedMarketCoin] = useState(null);
+  const [marketChart, setMarketChart] = useState([]);
+  const [marketChartLoading, setMarketChartLoading] = useState(false);
+  const [marketChartError, setMarketChartError] = useState("");
+  const [accountProfile, setAccountProfile] = useState(null);
+  const [accountProfileLoading, setAccountProfileLoading] = useState(false);
+  const [accountProfileSaving, setAccountProfileSaving] = useState(false);
+  const [accountProfileMessage, setAccountProfileMessage] = useState("");
+  const [accountProfileError, setAccountProfileError] = useState("");
+  const [subscriptionCheckoutPlan, setSubscriptionCheckoutPlan] =
+    useState(null);
+  const [subscriptionPaymentMethod, setSubscriptionPaymentMethod] =
+    useState("bank_transfer");
+  const [subscriptionPaymentReference, setSubscriptionPaymentReference] =
+    useState("");
+  const [subscriptionPaymentName, setSubscriptionPaymentName] = useState("");
+  const [subscriptionStatus, setSubscriptionStatus] = useState(null);
+  const [subscriptionLoading, setSubscriptionLoading] = useState(false);
+  const [subscriptionError, setSubscriptionError] = useState("");
+  const [subscriptionActionMessage, setSubscriptionActionMessage] =
+    useState("");
+  const [subscriptionRefreshKey, setSubscriptionRefreshKey] = useState(0);
+  const [subscriptionBusy, setSubscriptionBusy] = useState(false);
+  const [botStatus, setBotStatus] = useState(null);
+  const [botConfigDraft, setBotConfigDraft] = useState({});
+  const [botConfigSaving, setBotConfigSaving] = useState(false);
+  const [botLoading, setBotLoading] = useState(false);
+  const [botBusy, setBotBusy] = useState(false);
+  const [botError, setBotError] = useState("");
+  const [botMessage, setBotMessage] = useState("");
+  const [botRefreshKey, setBotRefreshKey] = useState(0);
+  const [adminSubscriptionRequests, setAdminSubscriptionRequests] = useState(
+    [],
+  );
+  const [adminReserveBalance, setAdminReserveBalance] = useState(null);
+  const [adminSubscriptionLoading, setAdminSubscriptionLoading] =
+    useState(false);
+  const [adminSubscriptionError, setAdminSubscriptionError] = useState("");
+  const [adminSubscriptionMessage, setAdminSubscriptionMessage] = useState("");
+  const [adminSubscriptionRefreshKey, setAdminSubscriptionRefreshKey] =
+    useState(0);
+  const [adminSubscriptionBusyId, setAdminSubscriptionBusyId] = useState(null);
+  const [adminSubscriptionReason, setAdminSubscriptionReason] = useState("");
+  const [adminReserveAmount, setAdminReserveAmount] = useState("");
+  const [adminReserveReason, setAdminReserveReason] = useState("");
+  const [adminReserveSubmitting, setAdminReserveSubmitting] = useState(false);
+  const subscriptionRequestActionIdsRef = useRef(new Map());
+  const subscriptionReviewActionIdsRef = useRef(new Map());
   const [watchlistSymbols, setWatchlistSymbols] = useState([]);
   const [priceAlerts, setPriceAlerts] = useState([]);
   const [alertAssetSymbol, setAlertAssetSymbol] = useState("BTC");
@@ -590,9 +945,15 @@ export default function CoinMasterApp() {
   // Deposits are credited by internal admins after request review.
   const [depositStep, setDepositStep] = useState(1);
   const [depositAmount, setDepositAmount] = useState("");
+  const [depositDisplayAmount, setDepositDisplayAmount] = useState("");
+  const [depositAmountDenomination, setDepositAmountDenomination] =
+    useState("asset");
   const [depositValidationError, setDepositValidationError] = useState("");
+  const [depositFeePercent, setDepositFeePercent] = useState(null);
+  const [depositFeeLoading, setDepositFeeLoading] = useState(false);
+  const [depositFeeError, setDepositFeeError] = useState("");
 
-  // Withdrawal requests are atomically reserved by the authenticated backend RPC.
+  // Withdrawal requests intentionally stop after review without a financial operation.
   const [withdrawStep, setWithdrawStep] = useState(1);
   const [withdrawMethod, setWithdrawMethod] = useState("");
   const [withdrawNetwork, setWithdrawNetwork] = useState("");
@@ -601,7 +962,7 @@ export default function CoinMasterApp() {
   const [withdrawValidationError, setWithdrawValidationError] = useState("");
   const [withdrawErrorModal, setWithdrawErrorModal] = useState(false);
   const [withdrawSubmitting, setWithdrawSubmitting] = useState(false);
-  const withdrawInFlightRef = useRef(false);
+  const [withdrawStopped, setWithdrawStopped] = useState(false);
   const [backendSection, setBackendSection] = useState("overview");
   const [backendRequests, setBackendRequests] = useState([]);
   const [backendHistory, setBackendHistory] = useState([]);
@@ -618,6 +979,8 @@ export default function CoinMasterApp() {
   const [backendActionMessage, setBackendActionMessage] = useState("");
   const [backendDeclineId, setBackendDeclineId] = useState(null);
   const [backendDeclineReason, setBackendDeclineReason] = useState("");
+  const [adminDepositFeeDraft, setAdminDepositFeeDraft] = useState("");
+  const [adminDepositFeeSaving, setAdminDepositFeeSaving] = useState(false);
   const backendRequestVersionRef = useRef(0);
   useAccessibleDialog(mobileMenuOpen, mobileNavigationRef, () =>
     setMobileMenuOpen(false),
@@ -628,18 +991,86 @@ export default function CoinMasterApp() {
   const isAdmin =
     user?.app_metadata?.admin === true || user?.app_metadata?.admin === "true";
 
-  const updateLandingPreference = (key, value) => {
+  const updateLandingPreference = async (key, value) => {
+    const nextCountry =
+      key === "country"
+        ? normalizeCountryCode(value)
+        : normalizeCountryCode(selectedCountry);
+    const nextLanguage =
+      key === "country"
+        ? getCountryDefaultLanguage(nextCountry)
+        : key === "language"
+          ? value
+          : selectedLanguage;
+    const nextCurrency =
+      key === "country"
+        ? getCountryDefaultCurrency(nextCountry)
+        : key === "currency"
+          ? value
+          : selectedCurrency;
+
     try {
-      saveLandingPreferences(
-        key === "country" ? value : selectedCountry,
-        key === "language" ? value : selectedLanguage,
-      );
+      saveLandingPreferences(nextCountry, nextLanguage, nextCurrency);
+      if (key === "currency" || key === "country") {
+        setDisplayCurrency(nextCurrency);
+      }
       setLandingPreferenceError("");
+      if (user?.id) {
+        const { error } = await requireSupabaseClient().rpc(
+          "save_account_preferences",
+          {
+            p_country_code: nextCountry,
+            p_language: nextLanguage,
+            p_currency_code: nextCurrency,
+          },
+        );
+        if (error) throw error;
+      }
     } catch (err) {
       console.error("Landing preferences save error:", err);
       setLandingPreferenceError(
-        "Your selection applies for this visit but could not be saved.",
+        user?.id
+          ? "Your preference could not be saved to your account. Retry or check your connection."
+          : "Your selection applies for this visit but could not be saved.",
       );
+    }
+  };
+
+  const handleAccountPreferencesSave = async (event) => {
+    event.preventDefault();
+    if (!user?.id || !accountProfile || accountProfileSaving) return;
+
+    setAccountProfileSaving(true);
+    setAccountProfileError("");
+    setAccountProfileMessage("");
+    try {
+      const country = normalizeCountryCode(accountProfile.country_code);
+      const language = accountProfile.preferred_language;
+      const currency = accountProfile.currency_code;
+      const { data, error } = await requireSupabaseClient().rpc(
+        "save_account_preferences",
+        {
+          p_country_code: country,
+          p_language: language,
+          p_currency_code: currency,
+        },
+      );
+      if (error) throw error;
+
+      saveLandingPreferences(country, language, currency);
+      setDisplayCurrency(currency);
+      setAccountProfile((current) => ({
+        ...(current || {}),
+        ...(data && typeof data === "object" ? data : {}),
+      }));
+      setAccountProfileMessage("Account preferences saved.");
+    } catch (error) {
+      console.error("Account preferences save error:", error);
+      setAccountProfileError(
+        formatSupabaseError(error, "Could not save account preferences."),
+      );
+    } finally {
+      setAccountProfileSaving(false);
     }
   };
 
@@ -653,8 +1084,19 @@ export default function CoinMasterApp() {
     );
     if (!failureKind) return undefined;
 
+    try {
+      globalThis.sessionStorage.removeItem(PASSWORD_RECOVERY_STATE_STORAGE_KEY);
+    } catch (err) {
+      console.error("Password recovery state cleanup error:", err);
+    }
+    globalThis.history.replaceState(
+      globalThis.history.state,
+      "",
+      clearPasswordRecoveryCallbackFromUrl(globalThis.location.href),
+    );
+
     const timer = globalThis.setTimeout(() => {
-      setAuthMode("reset");
+      setAuthMode("recovery");
       setOnboardingStage("auth");
       setAuthError(
         failureKind === "expired"
@@ -670,6 +1112,182 @@ export default function CoinMasterApp() {
 
   useEffect(() => {
     if (!user?.id) return undefined;
+    let active = true;
+    const userId = user.id;
+    const metadata = user.user_metadata || {};
+    let localPreferences = {};
+    try {
+      const savedPreferences = JSON.parse(getLandingPreferencesSnapshot());
+      localPreferences =
+        savedPreferences &&
+        typeof savedPreferences === "object" &&
+        !Array.isArray(savedPreferences)
+          ? savedPreferences
+          : {};
+    } catch (error) {
+      console.error("Local account preference parse error:", error);
+    }
+
+    const metadataCountry = normalizeCountryCode(
+      metadata.country_code || metadata.country,
+    );
+    const fallbackCountry =
+      metadataCountry || normalizeCountryCode(localPreferences.country);
+    const fallbackLanguage = LANDING_LANGUAGES.some(
+      (language) => language.value === metadata.preferred_language,
+    )
+      ? metadata.preferred_language
+      : LANDING_LANGUAGES.some(
+            (language) => language.value === localPreferences.language,
+          )
+        ? localPreferences.language
+        : getCountryDefaultLanguage(fallbackCountry);
+    const fallbackCurrency = DISPLAY_CURRENCIES.includes(
+      metadata.currency_code || localPreferences.currency,
+    )
+      ? metadata.currency_code || localPreferences.currency
+      : fallbackCountry
+        ? getCountryDefaultCurrency(fallbackCountry)
+        : "USD";
+
+    const loadPreferences = async () => {
+      let profile = null;
+      let profileReadError = null;
+      setAccountProfileLoading(true);
+      try {
+        const { data, error } = await requireSupabaseClient().rpc(
+          "get_my_account_profile",
+        );
+        if (error) throw error;
+        if (!data || typeof data !== "object") {
+          throw new Error("The account preference response was invalid.");
+        }
+        profile = data;
+      } catch (error) {
+        profileReadError = error;
+        console.error("Account preference load error:", error);
+      }
+
+      if (!active || currentUserIdRef.current !== userId) return;
+
+      if (!profileReadError && profile) {
+        setAccountProfile(profile);
+      }
+      setAccountProfileLoading(false);
+
+      const country = normalizeCountryCode(
+        profile?.country_code || fallbackCountry,
+      );
+      const language = LANDING_LANGUAGES.some(
+        (option) => option.value === profile?.preferred_language,
+      )
+        ? profile.preferred_language
+        : fallbackLanguage;
+      const currency = DISPLAY_CURRENCIES.includes(profile?.currency_code)
+        ? profile.currency_code
+        : fallbackCurrency;
+
+      try {
+        saveLandingPreferences(country, language, currency);
+        setDisplayCurrency(currency);
+        setLandingPreferenceError(
+          profileReadError
+            ? "Account preferences could not be loaded from your account. Local preferences are shown; changes may not sync across devices."
+            : "",
+        );
+      } catch (error) {
+        console.error("Account preference restore error:", error);
+        setLandingPreferenceError(
+          "Account preferences could not be stored in this browser.",
+        );
+      }
+
+      if (
+        !profileReadError &&
+        country &&
+        (!profile?.country_code || !profile?.currency_code)
+      ) {
+        try {
+          const { error } = await requireSupabaseClient().rpc(
+            "save_account_preferences",
+            {
+              p_country_code: country,
+              p_language: language,
+              p_currency_code: currency,
+            },
+          );
+          if (error) throw error;
+        } catch (error) {
+          if (!active || currentUserIdRef.current !== userId) return;
+          console.error("Legacy account preference migration error:", error);
+          setLandingPreferenceError(
+            "Account preferences could not be saved to your account.",
+          );
+        }
+      }
+    };
+
+    void loadPreferences();
+    return () => {
+      active = false;
+    };
+  }, [user?.id, user?.user_metadata]);
+
+  useEffect(() => {
+    if (!user?.id) return undefined;
+    const controller = new AbortController();
+    let active = true;
+
+    const loadSupportedCurrencies = async () => {
+      try {
+        const response = await fetch(COINGECKO_CURRENCIES_URL, {
+          cache: "force-cache",
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          throw new Error(
+            `Supported currency request failed (${response.status}).`,
+          );
+        }
+        const responseData = await response.json();
+        if (!Array.isArray(responseData)) {
+          throw new Error("Supported currency response was invalid.");
+        }
+        const supported = new Set(
+          responseData
+            .filter((currency) => typeof currency === "string")
+            .map((currency) => currency.toUpperCase()),
+        );
+        const currencyCodes = DISPLAY_CURRENCIES.filter((currency) =>
+          supported.has(currency),
+        );
+        if (currencyCodes.length === 0) {
+          throw new Error("No supported price currencies were returned.");
+        }
+        if (active && currentUserIdRef.current === user.id) {
+          setPriceCurrencyCodes(currencyCodes);
+          setPriceError("");
+        }
+      } catch (error) {
+        if (!active || error?.name === "AbortError") return;
+        console.error("Supported display currency load error:", error);
+        setPriceCurrencyCodes([]);
+        setPriceError(
+          "Supported price currencies could not be loaded. Fiat prices are temporarily unavailable.",
+        );
+      }
+    };
+
+    void loadSupportedCurrencies();
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [user?.id]);
+
+  useEffect(() => {
+    if (!user?.id) return undefined;
+    if (priceCurrencyCodes.length === 0) return undefined;
 
     const controller = new AbortController();
     let active = true;
@@ -684,9 +1302,9 @@ export default function CoinMasterApp() {
 
       const params = new URLSearchParams({
         ids: PRICED_CRYPTO_ASSETS.map((asset) => asset.id).join(","),
-        vs_currencies: DISPLAY_CURRENCIES.map((currency) =>
-          currency.toLowerCase(),
-        ).join(","),
+        vs_currencies: priceCurrencyCodes
+          .map((currency) => currency.toLowerCase())
+          .join(","),
         include_24hr_change: "true",
       });
 
@@ -710,28 +1328,29 @@ export default function CoinMasterApp() {
           }
 
           const pricesByCurrency = {};
-          for (const currency of DISPLAY_CURRENCIES) {
+          for (const currency of priceCurrencyCodes) {
             const currencyKey = currency.toLowerCase();
             const price = assetData[currencyKey];
             const change = assetData[`${currencyKey}_24h_change`];
 
             if (
-              typeof price !== "number" ||
-              !Number.isFinite(price) ||
-              price <= 0
+              typeof price === "number" &&
+              Number.isFinite(price) &&
+              price > 0
             ) {
-              throw new Error(
-                `Public price response included an invalid ${asset.symbol} price.`,
-              );
+              pricesByCurrency[currency] = {
+                price,
+                change:
+                  typeof change === "number" && Number.isFinite(change)
+                    ? change
+                    : null,
+              };
             }
-
-            pricesByCurrency[currency] = {
-              price,
-              change:
-                typeof change === "number" && Number.isFinite(change)
-                  ? change
-                  : null,
-            };
+          }
+          if (Object.keys(pricesByCurrency).length === 0) {
+            throw new Error(
+              `Public price response included no supported ${asset.symbol} prices.`,
+            );
           }
 
           nextPrices[asset.id] = pricesByCurrency;
@@ -842,7 +1461,121 @@ export default function CoinMasterApp() {
       controller.abort();
       globalThis.clearInterval(interval);
     };
-  }, [priceRefreshKey, user?.id]);
+  }, [priceCurrencyCodes, priceRefreshKey, user?.id]);
+
+  useEffect(() => {
+    const userId = user?.id;
+    if (!userId) return undefined;
+
+    const controller = new AbortController();
+    let active = true;
+
+    const fetchMarketOverview = async () => {
+      setMarketLoading(true);
+      setMarketError("");
+      const currency = displayCurrency.toLowerCase();
+
+      try {
+        const [marketResponse, globalResponse] = await Promise.all([
+          fetch(
+            `${COINGECKO_MARKETS_URL}?${new URLSearchParams({
+              vs_currency: currency,
+              order: "market_cap_desc",
+              per_page: "100",
+              page: "1",
+              sparkline: "true",
+              price_change_percentage: "24h,7d",
+            }).toString()}`,
+            { cache: "no-store", signal: controller.signal },
+          ),
+          fetch(COINGECKO_GLOBAL_URL, {
+            cache: "no-store",
+            signal: controller.signal,
+          }),
+        ]);
+
+        if (!marketResponse.ok || !globalResponse.ok) {
+          throw new Error("Public crypto market data could not be loaded.");
+        }
+
+        const [markets, globalData] = await Promise.all([
+          marketResponse.json(),
+          globalResponse.json(),
+        ]);
+        if (!active || currentUserIdRef.current !== userId) return;
+
+        if (!Array.isArray(markets)) {
+          throw new Error("The public market response was invalid.");
+        }
+        setMarketCoins(markets);
+        setMarketGlobal(globalData?.data || null);
+      } catch (error) {
+        if (!active || error?.name === "AbortError") return;
+        console.error("Crypto market overview fetch error:", error);
+        setMarketError(
+          error?.message || "Public crypto market data could not be loaded.",
+        );
+      } finally {
+        if (active) setMarketLoading(false);
+      }
+    };
+
+    void fetchMarketOverview();
+    const interval = globalThis.setInterval(fetchMarketOverview, 60_000);
+    return () => {
+      active = false;
+      controller.abort();
+      globalThis.clearInterval(interval);
+    };
+  }, [displayCurrency, marketRefreshKey, user?.id]);
+
+  useEffect(() => {
+    const coinId = selectedMarketCoin?.id;
+    const userId = user?.id;
+    if (!coinId || !userId) return undefined;
+
+    const controller = new AbortController();
+    let active = true;
+
+    const fetchChart = async () => {
+      try {
+        const response = await fetch(
+          `${COINGECKO_MARKET_CHART_URL}/${encodeURIComponent(
+            coinId,
+          )}/market_chart?${new URLSearchParams({
+            vs_currency: displayCurrency.toLowerCase(),
+            days: "7",
+          }).toString()}`,
+          { cache: "no-store", signal: controller.signal },
+        );
+        if (!response.ok) {
+          throw new Error("Coin price history could not be loaded.");
+        }
+        const data = await response.json();
+        if (
+          active &&
+          currentUserIdRef.current === userId &&
+          Array.isArray(data?.prices)
+        ) {
+          setMarketChart(data.prices);
+        }
+      } catch (error) {
+        if (!active || error?.name === "AbortError") return;
+        console.error("Coin chart fetch error:", error);
+        setMarketChartError(
+          error?.message || "Coin price history could not be loaded.",
+        );
+      } finally {
+        if (active) setMarketChartLoading(false);
+      }
+    };
+
+    void fetchChart();
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [selectedMarketCoin?.id, displayCurrency, user?.id]);
 
   useEffect(() => {
     const userId = user?.id;
@@ -917,23 +1650,6 @@ export default function CoinMasterApp() {
   const applySessionUser = useCallback((nextUser, fromAuthEvent = false) => {
     const nextUserId = nextUser?.id || null;
     const accountChanged = currentUserIdRef.current !== nextUserId;
-
-    if (nextUser && !currencyPreferenceLoadedRef.current) {
-      currencyPreferenceLoadedRef.current = true;
-      try {
-        const savedCurrency = globalThis.localStorage.getItem(
-          DISPLAY_CURRENCY_STORAGE_KEY,
-        );
-        if (DISPLAY_CURRENCIES.includes(savedCurrency)) {
-          setDisplayCurrency(savedCurrency);
-        }
-      } catch (err) {
-        console.error("Display currency preference read error:", err);
-        setCurrencyPreferenceError(
-          "Your display currency preference could not be loaded.",
-        );
-      }
-    }
 
     currentUserIdRef.current = nextUserId;
     setUser(nextUser);
@@ -1016,8 +1732,14 @@ export default function CoinMasterApp() {
       setSupportError("");
       setSupportSubmitting(false);
       setDepositSubmitting(false);
+      setDepositFeePercent(null);
+      setDepositFeeLoading(Boolean(nextUser));
+      setDepositFeeError("");
+      setAdminDepositFeeDraft("");
+      setAdminDepositFeeSaving(false);
       setWithdrawNetwork("");
       setWithdrawSubmitting(false);
+      setWithdrawStopped(false);
       setBackendRequests([]);
       setBackendHistory([]);
       setBackendOverview(null);
@@ -1029,6 +1751,36 @@ export default function CoinMasterApp() {
       setWalletBalances([]);
       setWalletError("");
       setWalletLoading(Boolean(nextUser));
+      setPriceCurrencyCodes([]);
+      setPriceError("");
+      setSubscriptionStatus(null);
+      setSubscriptionLoading(Boolean(nextUser));
+      setSubscriptionError("");
+      setSubscriptionActionMessage("");
+      setBotStatus(null);
+      setBotConfigDraft({});
+      setBotLoading(Boolean(nextUser));
+      setBotError("");
+      setBotMessage("");
+      setAdminSubscriptionRequests([]);
+      setAdminReserveBalance(null);
+      setAdminSubscriptionError("");
+      setAdminSubscriptionMessage("");
+      setAdminSubscriptionReason("");
+      setAdminReserveAmount("");
+      setAdminReserveReason("");
+      setAdminSubscriptionLoading(
+        Boolean(
+          nextUser &&
+            (nextUser.app_metadata?.admin === true ||
+              nextUser.app_metadata?.admin === "true"),
+        ),
+      );
+      setAdminSubscriptionBusyId(null);
+      setAdminReserveSubmitting(false);
+      subscriptionRequestActionIdsRef.current.clear();
+      subscriptionReviewActionIdsRef.current.clear();
+      setLandingPreferenceError("");
     }
 
     if (nextUser) {
@@ -1037,6 +1789,133 @@ export default function CoinMasterApp() {
       setOnboardingStage("auth");
     }
   }, []);
+
+  useEffect(() => {
+    if (!user?.id) return undefined;
+
+    let active = true;
+    const userId = user.id;
+
+    const loadStatus = async () => {
+      try {
+        const { data, error } = await requireSupabaseClient().rpc(
+          "get_my_subscription_status",
+        );
+        if (error) throw error;
+        if (!data || typeof data !== "object" || Array.isArray(data)) {
+          throw new Error("The subscription status response was invalid.");
+        }
+        if (active && currentUserIdRef.current === userId) {
+          setSubscriptionStatus(data);
+          setSubscriptionError("");
+        }
+      } catch (error) {
+        if (!active) return;
+        console.error("Subscription status load error:", error);
+        setSubscriptionError(
+          formatSupabaseError(
+            error,
+            "Could not load subscription and trading account status.",
+          ),
+        );
+      } finally {
+        if (active && currentUserIdRef.current === userId) {
+          setSubscriptionLoading(false);
+        }
+      }
+    };
+
+    void loadStatus();
+    return () => {
+      active = false;
+    };
+  }, [subscriptionRefreshKey, user?.id]);
+
+  useEffect(() => {
+    if (!user?.id) return undefined;
+
+    let active = true;
+    const userId = user.id;
+
+    const loadBotStatus = async () => {
+      try {
+        const { data, error } = await requireSupabaseClient().rpc(
+          "get_my_bot_status",
+        );
+        if (error) throw error;
+        if (!data || typeof data !== "object" || Array.isArray(data)) {
+          throw new Error("The bot status response was invalid.");
+        }
+        if (active && currentUserIdRef.current === userId) {
+          setBotStatus(data);
+          setBotError("");
+        }
+      } catch (error) {
+        if (!active) return;
+        console.error("Bot status load error:", error);
+        setBotError(
+          formatSupabaseError(error, "Could not load the automated bot."),
+        );
+      } finally {
+        if (active && currentUserIdRef.current === userId) {
+          setBotLoading(false);
+        }
+      }
+    };
+
+    void loadBotStatus();
+    return () => {
+      active = false;
+    };
+  }, [botRefreshKey, user?.id]);
+
+  useEffect(() => {
+    if (!user?.id || !isAdmin) return undefined;
+
+    let active = true;
+    const userId = user.id;
+
+    const loadAdminRequests = async () => {
+      try {
+        const { data, error } = await requireSupabaseClient().rpc(
+          "get_admin_subscription_requests",
+        );
+        if (error) throw error;
+        if (
+          !data ||
+          typeof data !== "object" ||
+          Array.isArray(data) ||
+          !Array.isArray(data.requests) ||
+          !Number.isFinite(Number(data.reserve_balance))
+        ) {
+          throw new Error("The subscription administration response was invalid.");
+        }
+        if (active && currentUserIdRef.current === userId) {
+          setAdminSubscriptionRequests(data.requests);
+          setAdminReserveBalance(Number(data.reserve_balance));
+          setAdminSubscriptionError("");
+        }
+      } catch (error) {
+        if (!active) return;
+        console.error("Admin subscription load error:", error);
+        setAdminSubscriptionError(
+          formatSupabaseError(
+            error,
+            "Could not load subscription administration data.",
+          ),
+        );
+      } finally {
+        if (active && currentUserIdRef.current === userId) {
+          setAdminSubscriptionLoading(false);
+        }
+      }
+    };
+
+    void loadAdminRequests();
+    return () => {
+      active = false;
+    };
+  }, [adminSubscriptionRefreshKey, isAdmin, user?.id]);
 
   const restoreAuthSession = useCallback(async () => {
     const eventVersion = authEventVersionRef.current;
@@ -1078,6 +1957,84 @@ export default function CoinMasterApp() {
     }
   }, [applySessionUser]);
 
+  const restorePasswordRecoveryMode = useCallback(
+    async (session, eventVersion) => {
+      if (!session?.user?.id || !session.access_token) return;
+
+      let storedState;
+      try {
+        storedState = globalThis.sessionStorage.getItem(
+          PASSWORD_RECOVERY_STATE_STORAGE_KEY,
+        );
+      } catch (err) {
+        console.error("Password recovery state read error:", err);
+        return;
+      }
+
+      const recoveryState = parsePasswordRecoveryState(
+        storedState,
+        session.user.id,
+      );
+      if (!recoveryState) {
+        if (storedState) {
+          try {
+            globalThis.sessionStorage.removeItem(
+              PASSWORD_RECOVERY_STATE_STORAGE_KEY,
+            );
+          } catch (err) {
+            console.error("Password recovery state cleanup error:", err);
+          }
+        }
+        return;
+      }
+
+      try {
+        const { data, error } = await requireSupabaseClient().auth.getUser(
+          session.access_token,
+        );
+        if (error) throw error;
+
+        if (
+          !authMountedRef.current ||
+          eventVersion !== authEventVersionRef.current ||
+          currentUserIdRef.current !== recoveryState.userId ||
+          data.user?.id !== recoveryState.userId
+        ) {
+          return;
+        }
+
+        setRecoverySessionValid(true);
+        setAuthMode("reset");
+        setOnboardingStage("auth");
+        setAuthError("");
+        setAuthSuccess("");
+        setCanResendConfirmation(false);
+      } catch (err) {
+        if (
+          !authMountedRef.current ||
+          eventVersion !== authEventVersionRef.current
+        ) {
+          return;
+        }
+        console.error("Password recovery session validation error:", err);
+        setRecoverySessionValid(false);
+        setAuthMode("recovery");
+        setOnboardingStage("auth");
+        setAuthError(
+          "This password reset link could not be verified. Request a new link and try again.",
+        );
+        try {
+          globalThis.sessionStorage.removeItem(
+            PASSWORD_RECOVERY_STATE_STORAGE_KEY,
+          );
+        } catch (storageError) {
+          console.error("Password recovery state cleanup error:", storageError);
+        }
+      }
+    },
+    [],
+  );
+
   // Subscribe before restoring so an auth event cannot be overwritten by a
   // stale session read.
   useEffect(() => {
@@ -1097,14 +2054,64 @@ export default function CoinMasterApp() {
     const { data: authListener } = supabase.auth.onAuthStateChange(
       (event, session) => {
         authEventVersionRef.current += 1;
+        const eventVersion = authEventVersionRef.current;
         if (event === "PASSWORD_RECOVERY") {
-          setAuthMode("reset");
-          setOnboardingStage("auth");
-          setAuthError("");
-          setAuthSuccess("");
-          setCanResendConfirmation(false);
-          setAuthPassword("");
-          setAuthPasswordConfirmation("");
+          const recoveryState = createPasswordRecoveryState(
+            session?.user?.id,
+            session?.expires_at,
+          );
+          if (recoveryState) {
+            try {
+              globalThis.sessionStorage.setItem(
+                PASSWORD_RECOVERY_STATE_STORAGE_KEY,
+                JSON.stringify(recoveryState),
+              );
+              setRecoverySessionValid(true);
+              setAuthMode("reset");
+              setOnboardingStage("auth");
+              setAuthError("");
+              setAuthSuccess("");
+              setCanResendConfirmation(false);
+              setAuthPassword("");
+              setAuthPasswordConfirmation("");
+            } catch (err) {
+              console.error("Password recovery state save error:", err);
+              setRecoverySessionValid(true);
+              setAuthMode("reset");
+              setOnboardingStage("auth");
+              setAuthError(
+                "Keep this page open while updating your password because recovery could not be preserved across a refresh.",
+              );
+            }
+          } else {
+            setRecoverySessionValid(false);
+            setAuthMode("recovery");
+            setOnboardingStage("auth");
+            setAuthError(
+              "This password reset link could not be verified. Request a new link and try again.",
+            );
+          }
+        } else if (
+          ["INITIAL_SESSION", "SIGNED_IN", "TOKEN_REFRESHED"].includes(event) &&
+          session
+        ) {
+          if (event === "SIGNED_IN") {
+            setRecoverySessionValid(false);
+            setAuthMode("login");
+          }
+          queueMicrotask(() =>
+            restorePasswordRecoveryMode(session, eventVersion),
+          );
+        } else if (event === "SIGNED_OUT") {
+          setRecoverySessionValid(false);
+          setAuthMode("login");
+          try {
+            globalThis.sessionStorage.removeItem(
+              PASSWORD_RECOVERY_STATE_STORAGE_KEY,
+            );
+          } catch (err) {
+            console.error("Password recovery state cleanup error:", err);
+          }
         }
         applySessionUser(session?.user || null, true);
         setAuthSessionError("");
@@ -1121,11 +2128,63 @@ export default function CoinMasterApp() {
       authMountedRef.current = false;
       authListener?.subscription?.unsubscribe();
     };
-  }, [applySessionUser, restoreAuthSession]);
+  }, [applySessionUser, restoreAuthSession, restorePasswordRecoveryMode]);
 
   // Fetch activity for the current account and discard results after account
   // changes or unmount.
   const accountUserId = user?.id;
+
+  useEffect(() => {
+    let active = true;
+    if (!accountUserId) {
+      return () => {
+        active = false;
+      };
+    }
+
+    Promise.resolve()
+      .then(() =>
+        requireSupabaseClient().rpc("get_deposit_fee_config"),
+      )
+      .then(({ data, error }) => {
+        if (error) throw error;
+        if (!data || !Object.hasOwn(data, "fee_percent")) {
+          throw new Error("The deposit fee configuration response is invalid.");
+        }
+        const rate =
+          data.fee_percent === null ? null : Number(data.fee_percent);
+        if (
+          rate !== null &&
+          (!Number.isFinite(rate) || rate < 0 || rate >= 100)
+        ) {
+          throw new Error("The configured deposit fee is invalid.");
+        }
+        if (!active || currentUserIdRef.current !== accountUserId) return;
+        setDepositFeePercent(rate);
+        setAdminDepositFeeDraft(rate === null ? "" : String(rate));
+        setDepositFeeError("");
+      })
+      .catch((error) => {
+        if (!active || currentUserIdRef.current !== accountUserId) return;
+        console.error(
+          "Deposit fee configuration fetch error:",
+          formatSupabaseError(error, "Could not load deposit fee configuration"),
+        );
+        setDepositFeePercent(null);
+        setDepositFeeError(
+          "Could not load the deposit fee configuration. Deposits are unavailable until it can be verified.",
+        );
+      })
+      .finally(() => {
+        if (active && currentUserIdRef.current === accountUserId) {
+          setDepositFeeLoading(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [accountUserId]);
 
   useEffect(() => {
     let active = true;
@@ -1165,13 +2224,29 @@ export default function CoinMasterApp() {
           return;
 
         if (transactionsResult.error) {
-          console.error("Transaction fetch error:", transactionsResult.error);
+          console.error(
+            "Transaction fetch error:",
+            formatSupabaseError(
+              transactionsResult.error,
+              "Could not load transaction history",
+            ),
+          );
           setTransactionsError("Could not load transaction history.");
           setTransactions([]);
           setTransactionsHaveMore(false);
           setTransactionCursor(null);
         } else {
-          setTransactions(transactionsResult.data || []);
+          const activityTransactions = transactionsResult.data || [];
+          setTransactions(activityTransactions);
+          if (
+            activityTransactions.some(
+              (transaction) =>
+                transaction.type === "deposit" &&
+                transaction.status === "pending",
+            )
+          ) {
+            setDepositPollingUserId(accountUserId);
+          }
           setTransactionsHaveMore(transactionsResult.hasMore);
           setTransactionCursor(transactionsResult.nextCursor);
           setTransactionsError("");
@@ -1179,7 +2254,13 @@ export default function CoinMasterApp() {
         }
 
         if (notificationsResult.error) {
-          console.error("Notification fetch error:", notificationsResult.error);
+          console.error(
+            "Notification fetch error:",
+            formatSupabaseError(
+              notificationsResult.error,
+              "Could not load notifications",
+            ),
+          );
           setNotificationsError("Could not load notifications.");
           setNotifications([]);
         } else {
@@ -1216,6 +2297,117 @@ export default function CoinMasterApp() {
       active = false;
     };
   }, [accountUserId, transactionTypeFilter]);
+
+  useEffect(() => {
+    if (!accountUserId || depositPollingUserId !== accountUserId) {
+      return undefined;
+    }
+
+    let active = true;
+    let polling = false;
+    const pollDepositStatus = async () => {
+      if (polling) return;
+      polling = true;
+      const requestVersion = ++transactionPageRequestVersionRef.current;
+      try {
+        const [activityResult, pendingDepositsResult, balanceResult] =
+          await Promise.allSettled([
+            loadAccountActivity(accountUserId, transactionTypeFilter),
+            loadTransactionPage(accountUserId, null, "deposit"),
+            loadWalletBalances(accountUserId),
+          ]);
+        if (
+          !active ||
+          currentUserIdRef.current !== accountUserId ||
+          transactionPageRequestVersionRef.current !== requestVersion
+        ) {
+          return;
+        }
+
+        if (activityResult.status === "rejected") {
+          console.error("Deposit status refresh error:", activityResult.reason);
+          setTransactionsError("Could not load transaction history.");
+        } else if (activityResult.value.transactionsResult.error) {
+          console.error(
+            "Deposit status refresh error:",
+            activityResult.value.transactionsResult.error,
+          );
+          setTransactionsError("Could not load transaction history.");
+        } else {
+          const currentTransactions =
+            activityResult.value.transactionsResult.data || [];
+          setTransactions(currentTransactions);
+          setTransactionsHaveMore(
+            activityResult.value.transactionsResult.hasMore,
+          );
+          setTransactionCursor(
+            activityResult.value.transactionsResult.nextCursor,
+          );
+          setTransactionsError("");
+        }
+
+        if (
+          pendingDepositsResult.status === "rejected" ||
+          pendingDepositsResult.value.error
+        ) {
+          console.error(
+            "Pending deposit refresh error:",
+            pendingDepositsResult.status === "rejected"
+              ? pendingDepositsResult.reason
+              : pendingDepositsResult.value.error,
+          );
+          setTransactionsError("Could not load transaction history.");
+        } else if (
+          !(pendingDepositsResult.value.data || []).some(
+            (transaction) => transaction.status === "pending",
+          )
+        ) {
+          setDepositPollingUserId(null);
+        }
+
+        if (
+          activityResult.status === "fulfilled" &&
+          activityResult.value.notificationsResult.error
+        ) {
+          console.error(
+            "Deposit notification refresh error:",
+            activityResult.value.notificationsResult.error,
+          );
+          setNotificationsError("Could not load notifications.");
+        } else if (activityResult.status === "fulfilled") {
+          setNotifications(
+            activityResult.value.notificationsResult.data || [],
+          );
+          setNotificationsError("");
+        }
+
+        if (balanceResult.status === "rejected") {
+          console.error(
+            "Deposit balance refresh error:",
+            balanceResult.reason,
+          );
+          setWalletError(
+            "Could not load your balances. Check the connection and wallet database setup, then retry.",
+          );
+        } else {
+          setWalletBalances(balanceResult.value);
+          setWalletError("");
+        }
+      } catch (error) {
+        if (!active || currentUserIdRef.current !== accountUserId) return;
+        console.error("Deposit status refresh error:", error);
+        setTransactionsError("Could not load transaction history.");
+      } finally {
+        polling = false;
+      }
+    };
+
+    const intervalId = globalThis.setInterval(pollDepositStatus, 15_000);
+    return () => {
+      active = false;
+      globalThis.clearInterval(intervalId);
+    };
+  }, [accountUserId, depositPollingUserId, transactionTypeFilter]);
 
   useEffect(() => {
     let active = true;
@@ -1287,7 +2479,7 @@ export default function CoinMasterApp() {
         const calls = [
           client.rpc("get_backend_overview"),
           isRequestList
-            ? client.rpc("get_backend_requests", {
+            ? client.rpc("get_backend_requests_with_details", {
                 p_request_kind:
                   backendSection === "overview" ? "all" : requestKind,
                 p_status:
@@ -1427,7 +2619,13 @@ export default function CoinMasterApp() {
         return;
 
       if (transactionsResult.error) {
-        console.error("Transaction refresh error:", transactionsResult.error);
+        console.error(
+          "Transaction refresh error:",
+          formatSupabaseError(
+            transactionsResult.error,
+            "Could not load transaction history",
+          ),
+        );
         setTransactionsError("Could not load transaction history.");
         setTransactionsHaveMore(false);
         setTransactionCursor(null);
@@ -1441,7 +2639,13 @@ export default function CoinMasterApp() {
       }
 
       if (notificationsResult.error) {
-        console.error("Notification refresh error:", notificationsResult.error);
+        console.error(
+          "Notification refresh error:",
+          formatSupabaseError(
+            notificationsResult.error,
+            "Could not load notifications",
+          ),
+        );
         setNotificationsError("Could not load notifications.");
       } else {
         setNotifications(notificationsResult.data || []);
@@ -1466,6 +2670,27 @@ export default function CoinMasterApp() {
         setTransactionsLoading(false);
         setNotificationsLoading(false);
       }
+    }
+  };
+
+  const handleMarkNotificationRead = async (notificationId) => {
+    if (!user?.id || !notificationId) return;
+    try {
+      const { error } = await requireSupabaseClient().rpc(
+        "mark_notification_read",
+        { p_notification_id: notificationId },
+      );
+      if (error) throw error;
+      setNotifications((current) =>
+        current.map((notification) =>
+          notification.id === notificationId
+            ? { ...notification, read_at: new Date().toISOString() }
+            : notification,
+        ),
+      );
+    } catch (error) {
+      console.error("Mark notification read error:", error);
+      setNotificationsError("Could not update notification status.");
     }
   };
 
@@ -1540,7 +2765,7 @@ export default function CoinMasterApp() {
     setBackendError("");
     try {
       const { data, error } = await requireSupabaseClient().rpc(
-        "get_backend_requests",
+        "get_backend_requests_with_details",
         {
           p_request_kind: requestKind,
           p_status: backendStatusFilter,
@@ -1563,6 +2788,10 @@ export default function CoinMasterApp() {
 
   const handleBackendRequestAction = async (request, action) => {
     if (!isAdmin || !request?.request_id || backendBusyRequestId) return;
+    if (request.request_kind === "withdrawal") {
+      setBackendActionMessage("Withdrawal requests cannot be processed.");
+      return;
+    }
     if (action === "decline" && !backendDeclineReason.trim()) {
       setBackendActionMessage("Enter a decline reason.");
       return;
@@ -1572,31 +2801,17 @@ export default function CoinMasterApp() {
     try {
       const actionId = globalThis.crypto.randomUUID();
       const functionName =
-        request.request_kind === "withdrawal"
-          ? {
-              approve: "approve_withdrawal_request",
-              decline: "decline_withdrawal_request",
-            }[action]
-          : {
-              approve: "approve_deposit_request",
-              decline: "decline_deposit_request",
-            }[action];
+        action === "decline"
+          ? "decline_deposit_request"
+          : "approve_deposit_request";
       const parameters =
-        request.request_kind === "withdrawal"
-          ? action === "decline"
-            ? {
-                p_request_id: request.request_id,
-                p_reason: backendDeclineReason.trim(),
-                p_action_id: actionId,
-              }
-            : { p_request_id: request.request_id, p_action_id: actionId }
-          : action === "decline"
-            ? {
-                p_request_id: request.request_id,
-                p_reason: backendDeclineReason.trim(),
-                p_action_id: actionId,
-              }
-            : { p_request_id: request.request_id, p_action_id: actionId };
+        action === "decline"
+          ? {
+              p_request_id: request.request_id,
+              p_reason: backendDeclineReason.trim(),
+              p_action_id: actionId,
+            }
+          : { p_request_id: request.request_id, p_action_id: actionId };
       const { error } = await requireSupabaseClient().rpc(
         functionName,
         parameters,
@@ -1604,12 +2819,8 @@ export default function CoinMasterApp() {
       if (error) throw error;
       setBackendActionMessage(
         action === "approve"
-          ? request.request_kind === "withdrawal"
-            ? "Withdrawal completed."
-            : "Deposit approved and credited."
-          : request.request_kind === "withdrawal"
-            ? "Withdrawal failed and reserved balance released."
-            : "Deposit failed.",
+          ? "Deposit approved and credited."
+          : "Deposit failed.",
       );
       setBackendDeclineId(null);
       setBackendDeclineReason("");
@@ -1623,6 +2834,61 @@ export default function CoinMasterApp() {
     } finally {
       setBackendBusyRequestId(null);
     }
+  };
+
+  const saveDepositFeeConfig = async (feePercent) => {
+    if (!isAdmin || adminDepositFeeSaving) return;
+    setAdminDepositFeeSaving(true);
+    setBackendActionMessage("");
+    try {
+      const { data, error } = await requireSupabaseClient().rpc(
+        "set_deposit_fee_config",
+        {
+          p_fee_percent: feePercent,
+          p_action_id: globalThis.crypto.randomUUID(),
+        },
+      );
+      if (error) throw error;
+      if (data?.success !== true) {
+        throw new Error("The deposit fee configuration response is invalid.");
+      }
+      setDepositFeePercent(feePercent);
+      setDepositFeeError("");
+      setAdminDepositFeeDraft(
+        feePercent === null ? "" : String(feePercent),
+      );
+      setBackendActionMessage(
+        feePercent === null
+          ? "Deposit fee cleared. New deposit requests are paused."
+          : "Deposit fee updated successfully.",
+      );
+    } catch (error) {
+      console.error("Deposit fee configuration update error:", error);
+      setBackendActionMessage(
+        "The deposit fee could not be updated. Refresh and verify the current configuration.",
+      );
+    } finally {
+      setAdminDepositFeeSaving(false);
+    }
+  };
+
+  const handleDepositFeeConfigSubmit = async (event) => {
+    event.preventDefault();
+    const text = adminDepositFeeDraft.trim();
+    if (!/^(?:\d+(?:\.\d{0,4})?|\.\d{1,4})$/.test(text)) {
+      setBackendActionMessage(
+        "Enter a valid fee percentage below 100 with up to four decimal places.",
+      );
+      return;
+    }
+    const feePercent = Number(text);
+    if (!Number.isFinite(feePercent) || feePercent < 0 || feePercent >= 100) {
+      setBackendActionMessage(
+        "Enter a valid fee percentage below 100 with up to four decimal places.",
+      );
+      return;
+    }
+    await saveDepositFeeConfig(feePercent);
   };
 
   const handleSupportRequestSubmit = async (event) => {
@@ -2016,6 +3282,36 @@ export default function CoinMasterApp() {
     setAuthError("");
     setAuthSuccess("");
     setCanResendConfirmation(false);
+    if (authMode === "signup") {
+      const todayValue = getDateInputToday();
+      const username = authUsername.trim();
+      if (!authFirstName.trim() || !authLastName.trim()) {
+        setAuthError("Enter your first and last name.");
+        return;
+      }
+      if (!/^[A-Za-z0-9_]{3,30}$/.test(username)) {
+        setAuthError(
+          "Username must be 3-30 characters using letters, numbers, or underscores.",
+        );
+        return;
+      }
+      if (!authDateOfBirth || authDateOfBirth >= todayValue) {
+        setAuthError("Enter a valid date of birth in the past.");
+        return;
+      }
+      if (!selectedCountry || !selectedCurrency) {
+        setAuthError("Choose your country to continue registration.");
+        return;
+      }
+      if (authPassword.length < 8) {
+        setAuthError("Password must contain at least 8 characters.");
+        return;
+      }
+      if (authPassword !== authPasswordConfirmation) {
+        setAuthError("Passwords do not match.");
+        return;
+      }
+    }
     setAuthLoading(true);
 
     try {
@@ -2037,19 +3333,28 @@ export default function CoinMasterApp() {
         }
       } else {
         const { error } = await requireSupabaseClient().auth.signUp({
-          email: authEmail,
+          email: authEmail.trim(),
           password: authPassword,
           options: {
-            data: buildSignupMetadata(
-              selectedCountry,
-              selectedLanguage,
+            data: buildSignupMetadata({
+              firstName: authFirstName,
+              lastName: authLastName,
+              username: authUsername,
+              dateOfBirth: authDateOfBirth,
+              country: selectedCountry,
+              language: selectedLanguage,
+              currency: selectedCurrency,
               selectedPlan,
-            ),
+            }),
           },
         });
 
         if (error) {
-          setAuthError(getAuthenticationErrorMessage(error));
+          setAuthError(
+            error.message?.toLowerCase().includes("username")
+              ? "That username is already taken. Choose another."
+              : getAuthenticationErrorMessage(error),
+          );
         } else {
           setAuthSuccess(
             "Account created! Please check your email for confirmation.",
@@ -2075,6 +3380,9 @@ export default function CoinMasterApp() {
       const { error } =
         await requireSupabaseClient().auth.resetPasswordForEmail(
           authEmail.trim(),
+          {
+            redirectTo: `${globalThis.location.origin}/`,
+          },
         );
 
       if (error) {
@@ -2121,6 +3429,14 @@ export default function CoinMasterApp() {
     setAuthError("");
     setAuthSuccess("");
 
+    if (!recoverySessionValid || !user?.id) {
+      setAuthMode("recovery");
+      setAuthError(
+        "This password reset link could not be verified. Request a new link and try again.",
+      );
+      return;
+    }
+
     if (authPassword !== authPasswordConfirmation) {
       setAuthError("Passwords do not match.");
       return;
@@ -2135,6 +3451,16 @@ export default function CoinMasterApp() {
       if (error) {
         setAuthError(getAuthenticationErrorMessage(error));
       } else {
+        try {
+          globalThis.sessionStorage.removeItem(
+            PASSWORD_RECOVERY_STATE_STORAGE_KEY,
+          );
+        } catch (storageError) {
+          console.error(
+            "Password recovery state cleanup error:",
+            storageError,
+          );
+        }
         setAuthPassword("");
         setAuthPasswordConfirmation("");
         setAuthSuccess("Your password has been updated.");
@@ -2148,6 +3474,12 @@ export default function CoinMasterApp() {
   };
 
   const returnFromPasswordReset = () => {
+    setRecoverySessionValid(false);
+    try {
+      globalThis.sessionStorage.removeItem(PASSWORD_RECOVERY_STATE_STORAGE_KEY);
+    } catch (err) {
+      console.error("Password recovery state cleanup error:", err);
+    }
     setAuthMode("login");
     setAuthError("");
     setAuthSuccess("");
@@ -2157,11 +3489,19 @@ export default function CoinMasterApp() {
   };
 
   const beginPasswordRecovery = () => {
+    setRecoverySessionValid(false);
+    try {
+      globalThis.sessionStorage.removeItem(PASSWORD_RECOVERY_STATE_STORAGE_KEY);
+    } catch (err) {
+      console.error("Password recovery state cleanup error:", err);
+    }
     setAuthMode("recovery");
     setAuthError("");
     setAuthSuccess("");
     setCanResendConfirmation(false);
   };
+
+  const isPasswordReset = authMode === "reset" && recoverySessionValid;
 
   const handleSignOut = async () => {
     setUserDropdownOpen(false);
@@ -2178,10 +3518,31 @@ export default function CoinMasterApp() {
   const handleDepositSubmit = async (event) => {
     event.preventDefault();
     setDepositValidationError("");
+    const supportedNetworks = WITHDRAWAL_NETWORKS[depositAsset] || [];
+    const assetPrecision = getDepositAssetPrecision(
+      depositAsset,
+      depositNetwork,
+    );
+
+    if (depositFeeLoading) {
+      setDepositValidationError("Deposit fee configuration is loading.");
+      return;
+    }
+    if (depositFeePercent === null) {
+      setDepositValidationError(
+        depositFeeError ||
+          "Deposit fees have not been configured. Please contact support.",
+      );
+      return;
+    }
 
     if (depositStep === 1) {
-      if (!Object.hasOwn(WITHDRAWAL_NETWORKS, depositAsset)) {
+      if (!supportedNetworks.length) {
         setDepositValidationError("Select a supported asset.");
+        return;
+      }
+      if (!supportedNetworks.includes(depositNetwork)) {
+        setDepositValidationError("Select a supported network.");
         return;
       }
       setDepositStep(2);
@@ -2189,21 +3550,84 @@ export default function CoinMasterApp() {
     }
 
     if (depositStep === 2) {
-      if (!getDepositFeeDetails(depositAmount)) {
+      if (
+        !getDepositFeeDetails(
+          depositAmount,
+          depositFeePercent,
+          assetPrecision,
+        ) ||
+        (depositAmountDenomination === "display" &&
+          !getDisplayDepositFeeDetails(
+            depositDisplayAmount,
+            depositFeePercent,
+          ))
+      ) {
         setDepositValidationError(
-          "Enter a valid amount with no more than two decimal places.",
+          assetPrecision === 6
+            ? "Enter a valid amount with no more than six decimal places."
+            : "Enter a valid amount with no more than eight decimal places.",
         );
         return;
       }
-      setDepositStep(3);
+      setDepositSubmitting(true);
+      try {
+        const { data, error } = await requireSupabaseClient().rpc(
+          "get_internal_deposit_reference",
+          { p_asset: depositAsset, p_network: depositNetwork },
+        );
+        if (error) throw error;
+        if (
+          typeof data?.address !== "string" ||
+          !data.address.length ||
+          data.address.endsWith("*****") ||
+          data.asset !== depositAsset ||
+          data.network !== depositNetwork
+        ) {
+          throw new Error("The deposit reference response is invalid.");
+        }
+        setDepositReferenceAddress(data.address);
+        setDepositStep(3);
+      } catch (error) {
+        console.error(
+          "Deposit reference lookup error:",
+          formatSupabaseError(error, "Could not load deposit reference"),
+        );
+        setDepositValidationError(
+          error?.message?.includes("No internal deposit reference")
+            ? "A deposit reference is not available for this asset and network. Contact support."
+            : "Could not load the deposit reference. Please try again.",
+        );
+      } finally {
+        setDepositSubmitting(false);
+      }
+      return;
+    }
+
+    if (depositStep === 3) {
+      if (!depositReferenceAddress) {
+        setDepositValidationError(
+          "Could not load the deposit reference. Please try again.",
+        );
+        return;
+      }
+      setDepositValidationError("");
+      setDepositStep(4);
       return;
     }
 
     if (!user?.id || depositSubmitting) return;
-    const feeDetails = getDepositFeeDetails(depositAmount);
-    if (!feeDetails || !Object.hasOwn(WITHDRAWAL_NETWORKS, depositAsset)) {
+    const feeDetails = getDepositFeeDetails(
+      depositAmount,
+      depositFeePercent,
+      assetPrecision,
+    );
+    if (
+      !feeDetails ||
+      !supportedNetworks.includes(depositNetwork) ||
+      !depositReferenceAddress
+    ) {
       setDepositValidationError(
-        "Deposit details are invalid. Review the asset and amount.",
+        "Deposit details are invalid. Review the asset, network, and amount.",
       );
       return;
     }
@@ -2214,6 +3638,7 @@ export default function CoinMasterApp() {
       const payload = JSON.stringify([
         user.id,
         depositAsset,
+        depositNetwork,
         feeDetails.grossAmount,
       ]);
       const stored = globalThis.localStorage.getItem(storageKey);
@@ -2237,27 +3662,102 @@ export default function CoinMasterApp() {
         );
       }
 
-      const { error } = await requireSupabaseClient().rpc(
+      const { data, error } = await requireSupabaseClient().rpc(
         "create_deposit_request",
         {
           p_asset: depositAsset,
+          p_network: depositNetwork,
           p_amount: feeDetails.grossAmount,
+          p_expected_fee_percent: depositFeePercent,
           p_idempotency_key: actionId,
         },
       );
       if (error) throw error;
+      if (
+        !data?.request_id ||
+        !["pending", "verified", "completed", "failed"].includes(
+          data.status,
+        ) ||
+        data.asset !== depositAsset ||
+        data.network !== depositNetwork ||
+        typeof data.address !== "string" ||
+        !data.address.length ||
+        data.address.endsWith("*****") ||
+        Number(data.amount) !== feeDetails.grossAmount ||
+        !Number.isFinite(Number(data.fee_percent)) ||
+        Number(data.fee_percent) < 0 ||
+        Number(data.fee_percent) >= 100 ||
+        !Number.isFinite(Number(data.fee_amount)) ||
+        !Number.isFinite(Number(data.net_amount))
+      ) {
+        throw new Error("The deposit request response is invalid.");
+      }
       globalThis.localStorage.removeItem(storageKey);
-      await new Promise((resolve) => globalThis.setTimeout(resolve, 10_000));
       if (currentUserIdRef.current !== user.id) return;
+      setDepositPollingUserId(user.id);
       setDepositStep(1);
       setDepositAsset("BTC");
+      setDepositNetwork(WITHDRAWAL_NETWORKS.BTC[0]);
       setDepositAmount("");
+      setDepositDisplayAmount("");
+      setDepositAmountDenomination("asset");
+      setDepositReferenceAddress("");
       setActiveTab("dashboard");
+      void refreshAccountActivity();
+      fetchWalletBalances();
     } catch (error) {
       console.error("Deposit request submission error:", error);
-      setDepositValidationError(
-        "Could not submit the deposit request. Please review the details and try again.",
-      );
+      if (error?.message?.includes("fee configuration changed")) {
+        try {
+          const { data, error: configError } =
+            await requireSupabaseClient().rpc("get_deposit_fee_config");
+          if (configError) throw configError;
+          const rate =
+            data?.fee_percent === null ? null : Number(data?.fee_percent);
+          if (
+            !data ||
+            !Object.hasOwn(data, "fee_percent") ||
+            (rate !== null &&
+              (!Number.isFinite(rate) || rate < 0 || rate >= 100))
+          ) {
+            throw new Error("The updated deposit fee configuration is invalid.");
+          }
+          if (currentUserIdRef.current === user.id) {
+            setDepositFeePercent(rate);
+            setAdminDepositFeeDraft(rate === null ? "" : String(rate));
+            setDepositFeeError("");
+            setDepositValidationError(
+              "The deposit fee changed. Review the updated fee and try again.",
+            );
+          }
+        } catch (configError) {
+          console.error(
+            "Deposit fee configuration refresh error:",
+            formatSupabaseError(
+              configError,
+              "Could not refresh deposit fee configuration",
+            ),
+          );
+          if (currentUserIdRef.current === user.id) {
+            setDepositFeePercent(null);
+            setDepositFeeError(
+              "Could not load the deposit fee configuration. Deposits are unavailable until it can be verified.",
+            );
+            setDepositValidationError(
+              "Could not verify the current deposit fee. Please try again.",
+            );
+          }
+        }
+      } else if (error?.message?.includes("Deposit fees are not configured")) {
+        setDepositFeePercent(null);
+        setDepositValidationError(
+          "Deposit fees have not been configured. Please contact support.",
+        );
+      } else {
+        setDepositValidationError(
+          "Could not submit the deposit request. Please review the details and try again.",
+        );
+      }
     } finally {
       setDepositSubmitting(false);
     }
@@ -2278,24 +3778,9 @@ export default function CoinMasterApp() {
 
     if (withdrawStep === 2) {
       const withdrawalDetails = getWithdrawalFeeDetails(withdrawAmount);
-      const wallet = walletBalances.find(
-        (balance) => balance.asset === withdrawMethod,
-      );
-      if (walletLoading || walletError || !wallet) {
-        setWithdrawValidationError(
-          "A current balance is required to validate this withdrawal. Refresh your balances and try again.",
-        );
-        return;
-      }
       if (!withdrawalDetails) {
         setWithdrawValidationError(
-          "Enter a valid amount with no more than two decimal places.",
-        );
-        return;
-      }
-      if (withdrawalDetails.grossAmount > Number(wallet.balance)) {
-        setWithdrawValidationError(
-          `The amount exceeds your available ${withdrawMethod} balance of ${formatFinancialAmount(wallet.balance)}.`,
+          "Enter a valid amount with no more than eight decimal places.",
         );
         return;
       }
@@ -2327,84 +3812,12 @@ export default function CoinMasterApp() {
     }
 
     if (withdrawStep === 5) {
-      if (!user?.id || withdrawInFlightRef.current) return;
-      const withdrawalDetails = getWithdrawalFeeDetails(withdrawAmount);
-      const wallet = walletBalances.find(
-        (balance) => balance.asset === withdrawMethod,
-      );
-      if (
-        walletLoading ||
-        walletError ||
-        !wallet ||
-        !withdrawalDetails ||
-        withdrawalDetails.grossAmount > Number(wallet.balance) ||
-        withdrawAddress.trim().length < 8
-      ) {
-        setWithdrawErrorModal(true);
-        return;
-      }
-
-      withdrawInFlightRef.current = true;
+      if (withdrawSubmitting || withdrawStopped) return;
       setWithdrawSubmitting(true);
-      try {
-        const storageKey = `coinmaster.pending-withdrawal.${user.id}`;
-        const payload = JSON.stringify([
-          user.id,
-          withdrawMethod,
-          withdrawNetwork,
-          withdrawAddress.trim(),
-          withdrawalDetails.grossAmount,
-        ]);
-        const stored = globalThis.localStorage.getItem(storageKey);
-        let actionId;
-        if (stored) {
-          const pending = JSON.parse(stored);
-          if (
-            pending?.payload !== payload ||
-            typeof pending?.requestId !== "string"
-          ) {
-            throw new Error(
-              "A previous withdrawal request has an unresolved result.",
-            );
-          }
-          actionId = pending.requestId;
-        } else {
-          actionId = globalThis.crypto.randomUUID();
-          globalThis.localStorage.setItem(
-            storageKey,
-            JSON.stringify({ payload, requestId: actionId }),
-          );
-        }
-
-        const { error } = await requireSupabaseClient().rpc(
-          "submit_withdrawal_request",
-          {
-            p_asset: withdrawMethod,
-            p_network: withdrawNetwork,
-            p_destination_address: withdrawAddress.trim(),
-            p_amount: withdrawalDetails.grossAmount,
-            p_idempotency_key: actionId,
-          },
-        );
-        if (error) throw error;
-        globalThis.localStorage.removeItem(storageKey);
-        await new Promise((resolve) => globalThis.setTimeout(resolve, 10_000));
-        if (currentUserIdRef.current !== user.id) return;
-        fetchWalletBalances();
-        await refreshAccountActivity();
-        setWithdrawStep(1);
-        setWithdrawMethod("");
-        setWithdrawNetwork("");
-        setWithdrawAddress("");
-        setWithdrawAmount("");
-        navigateToTab("dashboard");
-      } catch (error) {
-        console.error("Withdrawal request submission error:", error);
-        setWithdrawErrorModal(true);
-      } finally {
-        withdrawInFlightRef.current = false;
-        setWithdrawSubmitting(false);
-      }
+      await new Promise((resolve) => globalThis.setTimeout(resolve, 800));
+      setWithdrawSubmitting(false);
+      setWithdrawStopped(true);
+      setWithdrawErrorModal(true);
     }
   };
 
@@ -2414,6 +3827,9 @@ export default function CoinMasterApp() {
   };
 
   const currencyKey = displayCurrency;
+  const unreadNotificationCount = notifications.filter(
+    (notification) => !notification.read_at,
+  ).length;
   const marketTickers = PRICED_CRYPTO_ASSETS.map((asset) => {
     const quote = cryptoPrices[asset.id]?.[currencyKey];
     const change = quote?.change;
@@ -2441,18 +3857,350 @@ export default function CoinMasterApp() {
     const nextCurrency = event.target.value;
     if (!DISPLAY_CURRENCIES.includes(nextCurrency)) return;
 
-    setDisplayCurrency(nextCurrency);
+    void updateLandingPreference("currency", nextCurrency);
+  };
+
+  const handleSubscriptionRequest = async (planKey) => {
+    if (!user?.id || subscriptionBusy || !Object.hasOwn(PLAN_PRICES, planKey)) {
+      return;
+    }
+    setSubscriptionCheckoutPlan(planKey);
+    setSubscriptionPaymentReference("");
+    setSubscriptionPaymentName("");
+    setSubscriptionActionMessage("");
+    setSubscriptionError("");
+  };
+
+  const handleSubscriptionCheckoutSubmit = async (event) => {
+    event.preventDefault();
+    if (
+      !user?.id ||
+      !subscriptionCheckoutPlan ||
+      subscriptionBusy ||
+      !Object.hasOwn(PLAN_PRICES, subscriptionCheckoutPlan)
+    ) {
+      return;
+    }
+    const paymentReference = subscriptionPaymentReference.trim();
+    const paymentName = subscriptionPaymentName.trim();
+    if (!paymentName || !paymentReference) {
+      setSubscriptionError(
+        "Enter the payment account name and payment reference.",
+      );
+      return;
+    }
+
+    setSubscriptionBusy(true);
+    setSubscriptionError("");
+    setSubscriptionActionMessage("");
+    let actionId = subscriptionRequestActionIdsRef.current.get(
+      subscriptionCheckoutPlan,
+    );
+    if (!actionId) {
+      actionId = globalThis.crypto.randomUUID();
+      subscriptionRequestActionIdsRef.current.set(
+        subscriptionCheckoutPlan,
+        actionId,
+      );
+    }
     try {
+      const { data, error } = await requireSupabaseClient().rpc(
+        "request_subscription_change",
+        {
+          p_plan_key: subscriptionCheckoutPlan,
+          p_idempotency_key: actionId,
+          p_payment_method: subscriptionPaymentMethod,
+          p_payment_name: paymentName,
+          p_payment_reference: paymentReference,
+        },
+      );
+      if (error) throw error;
+      if (!data?.request_id || !data?.status) {
+        throw new Error("The subscription request response was invalid.");
+      }
+      subscriptionRequestActionIdsRef.current.delete(
+        subscriptionCheckoutPlan,
+      );
+      setSubscriptionActionMessage(
+        "Payment submitted for review. Your subscription remains inactive until an administrator approves it.",
+      );
+      setSubscriptionCheckoutPlan(null);
+      setSubscriptionLoading(true);
+      setAdminSubscriptionLoading(true);
+      setSubscriptionRefreshKey((key) => key + 1);
+      setAdminSubscriptionRefreshKey((key) => key + 1);
+    } catch (error) {
+      console.error("Subscription request error:", error);
+      setSubscriptionError(
+        formatSupabaseError(error, "Could not submit the subscription request."),
+      );
+    } finally {
+      setSubscriptionBusy(false);
+    }
+  };
+
+  const handleMarketCoinSelect = (coin) => {
+    setMarketChart([]);
+    setMarketChartLoading(true);
+    setMarketChartError("");
+    setSelectedMarketCoin(coin);
+  };
+
+  const handleBotControl = async (action) => {
+    if (!user?.id || botBusy || !["start", "pause", "stop"].includes(action)) {
+      return;
+    }
+    setBotBusy(true);
+    setBotLoading(true);
+    setBotError("");
+    setBotMessage("");
+    try {
+      const { data, error } = await requireSupabaseClient().rpc(
+        "set_bot_state",
+        {
+          p_action: action,
+          p_action_id: globalThis.crypto.randomUUID(),
+        },
+      );
+      if (error) throw error;
+      setBotMessage(
+        action === "start"
+          ? "Bot started. It will process only through the scheduled server engine."
+          : action === "pause"
+            ? "Bot paused. Open positions remain available for intervention."
+            : "Bot stopped. It cannot open new positions.",
+      );
+      setBotRefreshKey((key) => key + 1);
+    } catch (error) {
+      console.error("Bot control error:", error);
+      setBotError(formatSupabaseError(error, "Could not update the bot."));
+    } finally {
+      setBotBusy(false);
+    }
+  };
+
+  const handleBotConfigSubmit = async (event) => {
+    event.preventDefault();
+    if (!user?.id || botConfigSaving) return;
+    setBotConfigSaving(true);
+    setBotError("");
+    setBotMessage("");
+    try {
+      const { error } = await requireSupabaseClient().rpc("configure_my_bot", {
+        p_fast_ema_period: Number(
+          botConfigDraft.fast_ema_period ??
+            botStatus?.bot?.fast_ema_period ??
+            BOT_CONFIG_DEFAULTS.fast_ema_period,
+        ),
+        p_slow_ema_period: Number(
+          botConfigDraft.slow_ema_period ??
+            botStatus?.bot?.slow_ema_period ??
+            BOT_CONFIG_DEFAULTS.slow_ema_period,
+        ),
+        p_stop_loss_pct: Number(
+          botConfigDraft.stop_loss_pct ??
+            botStatus?.bot?.stop_loss_pct ??
+            BOT_CONFIG_DEFAULTS.stop_loss_pct,
+        ),
+        p_take_profit_pct: Number(
+          botConfigDraft.take_profit_pct ??
+            botStatus?.bot?.take_profit_pct ??
+            BOT_CONFIG_DEFAULTS.take_profit_pct,
+        ),
+        p_risk_per_trade_pct: Number(
+          botConfigDraft.risk_per_trade_pct ??
+            botStatus?.bot?.risk_per_trade_pct ??
+            BOT_CONFIG_DEFAULTS.risk_per_trade_pct,
+        ),
+        p_daily_loss_pause_pct: Number(
+          botConfigDraft.daily_loss_pause_pct ??
+            botStatus?.bot?.daily_loss_pause_pct ??
+            BOT_CONFIG_DEFAULTS.daily_loss_pause_pct,
+        ),
+        p_abnormal_move_pct: Number(
+          botConfigDraft.abnormal_move_pct ??
+            botStatus?.bot?.abnormal_move_pct ??
+            BOT_CONFIG_DEFAULTS.abnormal_move_pct,
+        ),
+      });
+      if (error) throw error;
+      setBotMessage(
+        "Strategy configuration saved. These proposed rules require backtesting before autonomous operation.",
+      );
+      setBotLoading(true);
+      setBotRefreshKey((key) => key + 1);
+    } catch (error) {
+      console.error("Bot strategy configuration error:", error);
+      setBotError(
+        formatSupabaseError(error, "Could not save strategy configuration."),
+      );
+    } finally {
+      setBotConfigSaving(false);
+    }
+  };
+
+  const handleCloseBotTrade = async (trade) => {
+    if (!trade?.trade_id || botBusy) return;
+    setBotBusy(true);
+    setBotLoading(true);
+    setBotError("");
+    setBotMessage("");
+    try {
+      const { data, error } = await requireSupabaseClient().rpc(
+        "close_my_bot_trade",
+        {
+          p_trade_id: trade.trade_id,
+          p_action_id: globalThis.crypto.randomUUID(),
+        },
+      );
+      if (error) throw error;
+      setBotMessage("The open position was closed internally.");
+      setBotRefreshKey((key) => key + 1);
+    } catch (error) {
+      console.error("Close bot trade error:", error);
+      setBotError(formatSupabaseError(error, "Could not close the position."));
+    } finally {
+      setBotBusy(false);
+    }
+  };
+
+  const handleAdminSubscriptionReview = async (request, decision) => {
+    if (
+      !isAdmin ||
+      adminSubscriptionBusyId ||
+      !request?.request_id ||
+      !["approve", "reject"].includes(decision) ||
+      (decision === "reject" && !adminSubscriptionReason.trim())
+    ) {
+      return;
+    }
+
+    const reason = adminSubscriptionReason.trim();
+    const actionKey = `${request.request_id}:${decision}:${reason}`;
+    let actionId = subscriptionReviewActionIdsRef.current.get(actionKey);
+    if (!actionId) {
+      actionId = globalThis.crypto.randomUUID();
+      subscriptionReviewActionIdsRef.current.set(actionKey, actionId);
+    }
+
+    setAdminSubscriptionBusyId(request.request_id);
+    setAdminSubscriptionError("");
+    setAdminSubscriptionMessage("");
+    try {
+      const { data, error } = await requireSupabaseClient().rpc(
+        "review_subscription_request",
+        {
+          p_request_id: request.request_id,
+          p_decision: decision,
+          p_reason: reason,
+          p_action_id: actionId,
+        },
+      );
+      if (error) throw error;
+      if (!data?.request_id || !data?.status) {
+        throw new Error("The subscription decision response was invalid.");
+      }
+      subscriptionReviewActionIdsRef.current.delete(actionKey);
+      setAdminSubscriptionReason("");
+      setAdminSubscriptionMessage(
+        decision === "approve"
+          ? "Subscription request approved."
+          : "Subscription request rejected.",
+      );
+      setAdminSubscriptionLoading(true);
+      setSubscriptionLoading(true);
+      setAdminSubscriptionRefreshKey((key) => key + 1);
+      setSubscriptionRefreshKey((key) => key + 1);
+    } catch (error) {
+      console.error("Subscription review error:", error);
+      setAdminSubscriptionError(
+        formatSupabaseError(error, "Could not review the subscription request."),
+      );
+    } finally {
+      setAdminSubscriptionBusyId(null);
+    }
+  };
+
+  const handleFundTradingReserve = async (event) => {
+    event.preventDefault();
+    const amount = Number(adminReserveAmount);
+    const reason = adminReserveReason.trim();
+    if (
+      !isAdmin ||
+      adminReserveSubmitting ||
+      !Number.isFinite(amount) ||
+      amount <= 0 ||
+      !reason
+    ) {
+      setAdminSubscriptionError(
+        "Enter a positive reserve amount and an audit reason.",
+      );
+      return;
+    }
+
+    const storageKey = `coinmaster.pending-trading-reserve.${user.id}`;
+    let actionId;
+    try {
+      const savedRequest = globalThis.localStorage.getItem(storageKey);
+      const parsedRequest = savedRequest ? JSON.parse(savedRequest) : null;
+      actionId =
+        parsedRequest?.amount === adminReserveAmount.trim() &&
+        parsedRequest?.reason === reason
+          ? parsedRequest.actionId
+          : globalThis.crypto.randomUUID();
+      if (!actionId) throw new Error("Reserve funding request ID is invalid.");
       globalThis.localStorage.setItem(
-        DISPLAY_CURRENCY_STORAGE_KEY,
-        nextCurrency,
+        storageKey,
+        JSON.stringify({
+          amount: adminReserveAmount.trim(),
+          reason,
+          actionId,
+        }),
       );
-      setCurrencyPreferenceError("");
-    } catch (err) {
-      console.error("Display currency preference save error:", err);
-      setCurrencyPreferenceError(
-        "Your selection applies for this session but could not be saved.",
+    } catch (error) {
+      console.error("Reserve funding request persistence error:", error);
+      setAdminSubscriptionError(
+        "The reserve funding request could not be saved safely in this browser.",
       );
+      return;
+    }
+
+    setAdminReserveSubmitting(true);
+    setAdminSubscriptionError("");
+    setAdminSubscriptionMessage("");
+    try {
+      const { data, error } = await requireSupabaseClient().rpc(
+        "fund_trading_capital_reserve",
+        {
+          p_amount: adminReserveAmount.trim(),
+          p_reason: reason,
+          p_action_id: actionId,
+        },
+      );
+      if (error) throw error;
+      if (!data?.success || !Number.isFinite(Number(data.balance))) {
+        throw new Error("The reserve funding response was invalid.");
+      }
+      try {
+        globalThis.localStorage.removeItem(storageKey);
+      } catch (error) {
+        console.error("Reserve funding idempotency cleanup error:", error);
+        setAdminSubscriptionError(
+          "The reserve was funded, but its retry key could not be cleared. Retrying the same amount and reason is safe.",
+        );
+      }
+      setAdminReserveAmount("");
+      setAdminReserveReason("");
+      setAdminSubscriptionMessage("Trading capital reserve funded.");
+      setAdminSubscriptionLoading(true);
+      setAdminSubscriptionRefreshKey((key) => key + 1);
+    } catch (error) {
+      console.error("Trading reserve funding error:", error);
+      setAdminSubscriptionError(
+        formatSupabaseError(error, "Could not fund the trading capital reserve."),
+      );
+    } finally {
+      setAdminReserveSubmitting(false);
     }
   };
 
@@ -2520,7 +4268,74 @@ export default function CoinMasterApp() {
     transactionTypeFilter,
   );
   const depositAssetOptions = Object.keys(WITHDRAWAL_NETWORKS);
-  const depositFeeDetails = getDepositFeeDetails(depositAmount);
+  const depositNetworkOptions = WITHDRAWAL_NETWORKS[depositAsset] || [];
+  const depositAssetPrecision = getDepositAssetPrecision(
+    depositAsset,
+    depositNetwork,
+  );
+  const depositFeeDetails =
+    depositAssetPrecision === null
+      ? null
+      : getDepositFeeDetails(
+          depositAmount,
+          depositFeePercent,
+          depositAssetPrecision,
+        );
+  const displayDepositAmountDetails =
+    depositAmountDenomination === "display"
+      ? getDisplayDepositFeeDetails(
+          depositDisplayAmount,
+          depositFeePercent,
+        )
+      : null;
+  const depositFeeDisplayAmountUnrounded =
+    depositFeeDetails &&
+    convertAmountDenomination(
+      depositFeeDetails.feeAmount,
+      "asset",
+      "display",
+      getCryptoPrice(cryptoPrices, depositAsset, currencyKey),
+    );
+  const depositFeeDisplayAmount = Number.isFinite(
+    depositFeeDisplayAmountUnrounded,
+  )
+    ? Number(depositFeeDisplayAmountUnrounded.toFixed(2))
+    : null;
+  const displayDepositFeeDetails =
+    depositAmountDenomination === "display"
+      ? depositFeeDetails &&
+        displayDepositAmountDetails &&
+        Number.isFinite(depositFeeDisplayAmount)
+        ? {
+            grossAmount: displayDepositAmountDetails.grossAmount,
+            feeAmount: depositFeeDisplayAmount,
+            netAmount: Number(
+              (
+                displayDepositAmountDetails.grossAmount -
+                depositFeeDisplayAmount
+              ).toFixed(2),
+            ),
+          }
+        : null
+      : depositFeeDetails
+        ? {
+            grossAmount:
+              convertAmountDenomination(
+                depositFeeDetails.grossAmount,
+                "asset",
+                "display",
+                getCryptoPrice(cryptoPrices, depositAsset, currencyKey),
+              ) ?? null,
+            feeAmount: depositFeeDisplayAmount ?? null,
+            netAmount:
+              convertAmountDenomination(
+                depositFeeDetails.netAmount,
+                "asset",
+                "display",
+                getCryptoPrice(cryptoPrices, depositAsset, currencyKey),
+              ) ?? null,
+          }
+        : null;
   const withdrawalFeeDetails = getWithdrawalFeeDetails(withdrawAmount);
   const withdrawalNetworkOptions = WITHDRAWAL_NETWORKS[withdrawMethod] || [];
 
@@ -2633,6 +4448,7 @@ export default function CoinMasterApp() {
   const handlePriceAlertSubmit = async (event) => {
     event.preventDefault();
     if (!user?.id || watchlistOwnerId !== user.id) return;
+    if (!priceCurrencyCodes.includes(displayCurrency)) return;
 
     const threshold = Number(alertThreshold);
     if (!Number.isFinite(threshold) || threshold <= 0) {
@@ -2795,14 +4611,13 @@ export default function CoinMasterApp() {
                 <select
                   id="onboarding-country"
                   value={selectedCountry}
-                  onChange={(e) =>
-                    updateLandingPreference("country", e.target.value)
-                  }
+                  onChange={(e) => void updateLandingPreference("country", e.target.value)}
                   className="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-blue-500 transition"
                 >
-                  {COUNTRY_OPTIONS.map((country) => (
-                    <option key={country} value={country}>
-                      {tx(country)}
+                  <option value="">{tx("Select country")}</option>
+                  {COUNTRY_OPTIONS.map(({ code, name }) => (
+                    <option key={code} value={code}>
+                      {tx(name)}
                     </option>
                   ))}
                 </select>
@@ -2820,9 +4635,7 @@ export default function CoinMasterApp() {
                 <select
                   id="onboarding-language"
                   value={selectedLanguage}
-                  onChange={(e) =>
-                    updateLandingPreference("language", e.target.value)
-                  }
+                  onChange={(e) => void updateLandingPreference("language", e.target.value)}
                   className="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-blue-500 transition"
                 >
                   <option value="English">{tx("English")}</option>
@@ -2835,9 +4648,39 @@ export default function CoinMasterApp() {
                 </select>
               </div>
 
+              <div>
+                <label
+                  htmlFor="onboarding-currency"
+                  className="flex items-center space-x-1.5 text-[10px] text-zinc-400 font-bold uppercase tracking-wider mb-1"
+                >
+                  <span>{tx("Display currency")}</span>
+                </label>
+                <select
+                  id="onboarding-currency"
+                  value={selectedCurrency}
+                  onChange={(event) => void updateLandingPreference("currency", event.target.value)}
+                  className="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-blue-500 transition"
+                >
+                  {DISPLAY_CURRENCY_OPTIONS.map((currency) => (
+                    <option key={currency.code} value={currency.code}>
+                      {currency.code} — {currency.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               <button
                 type="button"
-                onClick={() => setOnboardingStage("auth")}
+                onClick={() => {
+                  if (authMode === "signup" && !selectedCountry) {
+                    setLandingPreferenceError(
+                      "Choose your country to continue registration.",
+                    );
+                    return;
+                  }
+                  setLandingPreferenceError("");
+                  setOnboardingStage("auth");
+                }}
                 className="w-full bg-blue-600 hover:bg-blue-500 text-white font-bold py-3 rounded-xl text-xs transition shadow-lg shadow-blue-600/20"
               >
                 {tx("Continue")}
@@ -2863,7 +4706,7 @@ export default function CoinMasterApp() {
               </button>
               <p className="text-center text-[10px] leading-5 text-zinc-500">
                 {tx(
-                  "Your region and language choices are saved in this browser and included with your sign-up preferences.",
+                  "Your country, language, and currency preferences are saved with your account after registration.",
                 )}
               </p>
             </div>
@@ -2877,7 +4720,7 @@ export default function CoinMasterApp() {
   // ONBOARDING STAGE 2: STANDALONE SIGN IN / SIGN UP
   // ==========================================
   if (
-    authMode === "reset" ||
+    isPasswordReset ||
     (authMode === "signup" && authSuccess && user) ||
     (!user && onboardingStage === "auth")
   ) {
@@ -2897,7 +4740,7 @@ export default function CoinMasterApp() {
             <h1 className="text-xl font-bold tracking-tight">
               {authMode === "recovery"
                 ? tx("Reset your password")
-                : authMode === "reset"
+                : isPasswordReset
                   ? tx("Choose a new password")
                   : authMode === "login"
                     ? tx("Sign In to Coin Master")
@@ -2907,7 +4750,7 @@ export default function CoinMasterApp() {
             <p className="text-xs text-zinc-400">
               {tx("Region:")}{" "}
               <span className="text-blue-400 font-medium">
-                {tx(selectedCountry)}
+                {tx(getCountryName(selectedCountry) || "Not selected")}
               </span>
               {tx(" | Lang: ")}
               <span className="text-blue-400 font-medium">
@@ -2935,7 +4778,7 @@ export default function CoinMasterApp() {
             </div>
           )}
 
-          {authMode === "reset" && authSuccess ? (
+          {isPasswordReset && authSuccess ? (
             <button
               type="button"
               onClick={returnFromPasswordReset}
@@ -2943,7 +4786,7 @@ export default function CoinMasterApp() {
             >
               {tx(user ? "Continue to CoinMaster" : "Return to sign in")}
             </button>
-          ) : authMode === "reset" ? (
+          ) : isPasswordReset ? (
             <form onSubmit={handlePasswordResetSubmit} className="space-y-4">
               <div>
                 <label
@@ -3050,6 +4893,86 @@ export default function CoinMasterApp() {
             </button>
           ) : (
             <form onSubmit={handleAuthSubmit} className="space-y-4">
+              {authMode === "signup" && (
+                <>
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <div>
+                      <label
+                        htmlFor="auth-first-name"
+                        className="text-[10px] text-zinc-400 font-bold uppercase tracking-wider"
+                      >
+                        {tx("First name")}
+                      </label>
+                      <input
+                        id="auth-first-name"
+                        type="text"
+                        required
+                        maxLength={80}
+                        autoComplete="given-name"
+                        value={authFirstName}
+                        onChange={(event) => setAuthFirstName(event.target.value)}
+                        className="mt-1 w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-blue-500 transition"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="auth-last-name"
+                        className="text-[10px] text-zinc-400 font-bold uppercase tracking-wider"
+                      >
+                        {tx("Last name")}
+                      </label>
+                      <input
+                        id="auth-last-name"
+                        type="text"
+                        required
+                        maxLength={80}
+                        autoComplete="family-name"
+                        value={authLastName}
+                        onChange={(event) => setAuthLastName(event.target.value)}
+                        className="mt-1 w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-blue-500 transition"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="auth-username"
+                      className="text-[10px] text-zinc-400 font-bold uppercase tracking-wider"
+                    >
+                      {tx("Username")}
+                    </label>
+                    <input
+                      id="auth-username"
+                      type="text"
+                      required
+                      minLength={3}
+                      maxLength={30}
+                      pattern="[A-Za-z0-9_]{3,30}"
+                      autoComplete="username"
+                      value={authUsername}
+                      onChange={(event) => setAuthUsername(event.target.value)}
+                      className="mt-1 w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-blue-500 transition"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="auth-date-of-birth"
+                      className="text-[10px] text-zinc-400 font-bold uppercase tracking-wider"
+                    >
+                      {tx("Date of birth")}
+                    </label>
+                    <input
+                      id="auth-date-of-birth"
+                      type="date"
+                      required
+                      max={getDateInputToday()}
+                      autoComplete="bday"
+                      value={authDateOfBirth}
+                      onChange={(event) => setAuthDateOfBirth(event.target.value)}
+                      className="mt-1 w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-blue-500 transition"
+                    />
+                  </div>
+                </>
+              )}
               <div>
                 <label
                   htmlFor="auth-email"
@@ -3090,6 +5013,27 @@ export default function CoinMasterApp() {
                   className="mt-1 w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-blue-500 transition"
                 />
               </div>
+              {authMode === "signup" && (
+                <div>
+                  <label
+                    htmlFor="auth-signup-confirm-password"
+                    className="text-[10px] text-zinc-400 font-bold uppercase tracking-wider"
+                  >
+                    {tx("Confirm password")}
+                  </label>
+                  <input
+                    id="auth-signup-confirm-password"
+                    type="password"
+                    required
+                    autoComplete="new-password"
+                    value={authPasswordConfirmation}
+                    onChange={(event) =>
+                      setAuthPasswordConfirmation(event.target.value)
+                    }
+                    className="mt-1 w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-blue-500 transition"
+                  />
+                </div>
+              )}
 
               <div className="flex gap-2">
                 <button
@@ -3247,15 +5191,17 @@ export default function CoinMasterApp() {
             <button
               type="button"
               onClick={() => setNotificationsOpen(!notificationsOpen)}
-              aria-label={`Notifications${notifications.length ? ` (${notifications.length})` : ""}`}
+              aria-label={`Notifications${unreadNotificationCount ? ` (${unreadNotificationCount} unread)` : ""}`}
               aria-expanded={notificationsOpen}
               aria-controls="notifications-panel"
               className="relative p-2 text-zinc-400 hover:text-white bg-zinc-900 border border-zinc-800 rounded-xl hover:bg-zinc-800 transition"
             >
               <Bell className="w-5 h-5" />
 
-              {notifications.length > 0 && (
-                <span className="absolute top-1 right-1 w-2.5 h-2.5 bg-blue-500 rounded-full ring-2 ring-[#12141a]" />
+              {unreadNotificationCount > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-4 rounded-full bg-blue-500 px-1 text-[9px] leading-4 text-white ring-2 ring-[#12141a]">
+                  {unreadNotificationCount}
+                </span>
               )}
             </button>
 
@@ -3306,7 +5252,7 @@ export default function CoinMasterApp() {
                     notifications.map((n) => (
                       <div
                         key={n.id}
-                        className="p-3 hover:bg-zinc-800/40 text-xs transition"
+                        className={`p-3 text-xs transition ${n.read_at ? "opacity-70" : "hover:bg-zinc-800/40"}`}
                       >
                         <div className="font-medium text-zinc-200">
                           {tx(n.title)}
@@ -3319,6 +5265,15 @@ export default function CoinMasterApp() {
                         <div className="text-[10px] text-zinc-500 mt-1">
                           {formatDate(n.created_at)}
                         </div>
+                        {!n.read_at && (
+                          <button
+                            type="button"
+                            onClick={() => handleMarkNotificationRead(n.id)}
+                            className="mt-2 text-[10px] font-medium text-blue-400 hover:text-blue-300"
+                          >
+                            {tx("Mark as read")}
+                          </button>
+                        )}
                       </div>
                     ))
                   )}
@@ -3328,6 +5283,28 @@ export default function CoinMasterApp() {
           </div>
 
           {/* User Profile Menu */}
+          <label className="flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900 px-1.5 py-1.5 text-xs text-zinc-300 sm:px-2">
+            <Globe
+              className="hidden h-4 w-4 text-zinc-400 sm:block"
+              aria-hidden="true"
+            />
+            <span className="sr-only">{tx("Country")}</span>
+            <select
+              aria-label={tx("Country")}
+              value={selectedCountry}
+              onChange={(event) =>
+                void updateLandingPreference("country", event.target.value)
+              }
+              className="max-w-[72px] bg-transparent text-xs text-zinc-200 outline-none sm:max-w-[120px]"
+            >
+              <option value="">{tx("Select country")}</option>
+              {COUNTRY_OPTIONS.map(({ code, name }) => (
+                <option key={code} value={code} className="bg-[#12141a]">
+                  {tx(name)}
+                </option>
+              ))}
+            </select>
+          </label>
           <label className="flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900 px-1.5 py-1.5 text-xs text-zinc-300 sm:px-2">
             <Languages
               className="hidden h-4 w-4 text-zinc-400 sm:block"
@@ -3453,6 +5430,8 @@ export default function CoinMasterApp() {
                   : []),
                 { id: "markets", label: "Markets", icon: BarChart3 },
                 { id: "trade", label: "Trade", icon: LineChart },
+                { id: "bot", label: "Automated Bot", icon: TrendingUp },
+                { id: "bot", label: "Automated Bot", icon: TrendingUp },
                 {
                   id: "transaction-history",
                   label: "Transaction History",
@@ -3466,6 +5445,7 @@ export default function CoinMasterApp() {
                   icon: Star,
                 },
                 { id: "portfolio", label: "Portfolio", icon: PieChart },
+                { id: "settings", label: "Account Settings", icon: Settings },
                 { id: "support", label: "Help & Support", icon: HelpCircle },
               ].map((item) => {
                 const IconComp = item.icon;
@@ -3592,11 +5572,6 @@ export default function CoinMasterApp() {
                     {tx("Trading & Investing")}
                   </p>
                 )}
-                {currencyPreferenceError && (
-                  <p className="text-xs text-amber-300" role="status">
-                    {tx(currencyPreferenceError)}
-                  </p>
-                )}
                 <div className="space-y-1">
                   {[
                     { id: "markets", label: "Markets", icon: BarChart3 },
@@ -3657,6 +5632,18 @@ export default function CoinMasterApp() {
                   </button>
 
                   <button
+                    onClick={() => navigateToTab("settings")}
+                    className={`w-full flex items-center space-x-3 px-3 py-2.5 rounded-xl font-medium text-xs transition ${
+                      activeTab === "settings"
+                        ? "bg-blue-600/20 text-blue-400 border border-blue-500/30"
+                        : "text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/50"
+                    }`}
+                  >
+                    <Settings className="w-5 h-5 shrink-0" />
+                    {!sidebarCollapsed && <span>{tx("Account Settings")}</span>}
+                  </button>
+
+                  <button
                     onClick={() => navigateToTab("support")}
                     className={`w-full flex items-center space-x-3 px-3 py-2.5 rounded-xl font-medium text-xs transition ${
                       activeTab === "support"
@@ -3708,11 +5695,18 @@ export default function CoinMasterApp() {
                 </div>
                 <button
                   type="button"
-                  onClick={() => setBackendRefreshKey((key) => key + 1)}
-                  disabled={backendLoading}
+                  onClick={() => {
+                    setAdminSubscriptionLoading(true);
+                    setAdminSubscriptionError("");
+                    setBackendRefreshKey((key) => key + 1);
+                    setAdminSubscriptionRefreshKey((key) => key + 1);
+                  }}
+                  disabled={backendLoading || adminSubscriptionLoading}
                   className="rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
                 >
-                  {backendLoading ? tx("Loading…") : tx("Refresh Backend")}
+                  {backendLoading || adminSubscriptionLoading
+                    ? tx("Loading…")
+                    : tx("Refresh Backend")}
                 </button>
               </div>
 
@@ -3741,6 +5735,8 @@ export default function CoinMasterApp() {
                   ["overview", "Overview"],
                   ["withdrawals", "Withdrawal Requests"],
                   ["deposits", "Deposit Requests"],
+                  ["fees", "Deposit Fee Settings"],
+                  ["subscriptions", "Subscriptions & Capital"],
                   ["history", "Processing History"],
                 ].map(([section, label]) => (
                   <button
@@ -3765,6 +5761,256 @@ export default function CoinMasterApp() {
                   </button>
                 ))}
               </nav>
+
+              {backendSection === "subscriptions" && (
+                <section className="space-y-5">
+                  {adminSubscriptionError && (
+                    <p
+                      className="rounded-xl border border-rose-500/30 bg-rose-500/5 p-4 text-xs text-rose-200"
+                      role="alert"
+                    >
+                      {tx(adminSubscriptionError)}
+                    </p>
+                  )}
+                  {adminSubscriptionMessage && (
+                    <p
+                      className="rounded-xl border border-blue-500/20 bg-blue-500/5 p-3 text-xs text-blue-200"
+                      role="status"
+                    >
+                      {tx(adminSubscriptionMessage)}
+                    </p>
+                  )}
+                  <form
+                    onSubmit={handleFundTradingReserve}
+                    className="space-y-3 rounded-2xl border border-zinc-800 bg-[#12141a] p-5"
+                  >
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                      <h2 className="font-semibold">
+                        {tx("Trading capital reserve")}
+                      </h2>
+                      <p className="text-xs text-zinc-400">
+                        {tx("Available")}:{" "}
+                        {adminReserveBalance === null
+                          ? tx("Loading…")
+                          : formatCurrency(adminReserveBalance, "USD")}
+                      </p>
+                    </div>
+                    <div className="grid gap-3 sm:grid-cols-[1fr_2fr_auto]">
+                      <label className="space-y-1 text-xs text-zinc-400">
+                        <span>{tx("Amount (USD)")}</span>
+                        <input
+                          type="number"
+                          min="0.01"
+                          step="0.01"
+                          required
+                          value={adminReserveAmount}
+                          onChange={(event) =>
+                            setAdminReserveAmount(event.target.value)
+                          }
+                          className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white"
+                        />
+                      </label>
+                      <label className="space-y-1 text-xs text-zinc-400">
+                        <span>{tx("Audit reason")}</span>
+                        <input
+                          type="text"
+                          maxLength={500}
+                          required
+                          value={adminReserveReason}
+                          onChange={(event) =>
+                            setAdminReserveReason(event.target.value)
+                          }
+                          className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white"
+                        />
+                      </label>
+                      <button
+                        type="submit"
+                        disabled={
+                          adminReserveSubmitting || adminSubscriptionLoading
+                        }
+                        className="self-end rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+                      >
+                        {adminReserveSubmitting
+                          ? tx("Funding…")
+                          : tx("Fund reserve")}
+                      </button>
+                    </div>
+                    <p className="text-xs text-zinc-500">
+                      {tx(
+                        "This reserve funds only virtual trading capital. Every funding action is recorded in the audit ledger.",
+                      )}
+                    </p>
+                  </form>
+
+                  <div className="rounded-2xl border border-zinc-800 bg-[#12141a] p-5">
+                    <div className="flex items-center justify-between gap-3">
+                      <h2 className="font-semibold">
+                        {tx("Pending subscription requests")}
+                      </h2>
+                      {adminSubscriptionLoading && (
+                        <span className="text-xs text-zinc-400" role="status">
+                          {tx("Loading…")}
+                        </span>
+                      )}
+                    </div>
+                    {adminSubscriptionRequests.length === 0 &&
+                    !adminSubscriptionLoading ? (
+                      <p className="mt-4 text-sm text-zinc-400">
+                        {tx("No subscription requests are waiting for review.")}
+                      </p>
+                    ) : (
+                      <ul className="mt-3 divide-y divide-zinc-800">
+                        {adminSubscriptionRequests.map((request) => (
+                          <li
+                            key={request.request_id}
+                            className="space-y-3 py-4"
+                          >
+                            <div className="flex flex-wrap justify-between gap-3 text-xs">
+                              <div>
+                                <p className="font-medium text-zinc-100">
+                                  {request.email || request.user_id}
+                                  {request.username
+                                    ? ` · @${request.username}`
+                                    : ""}
+                                </p>
+                                <p className="mt-1 text-zinc-400">
+                                  {tx(request.request_kind)} ·{" "}
+                                  {request.requested_plan}{" "}
+                                  · {tx("Current plan")}:{" "}
+                                  {request.current_plan}
+                                </p>
+                                {request.details?.payment_status && (
+                                  <p className="mt-1 text-zinc-400">
+                                    {tx("Payment")}: {tx(request.details.payment_method)} · {request.details.payment_name} · {request.details.payment_reference}
+                                  </p>
+                                )}
+                              </div>
+                              <time className="text-zinc-500">
+                                {formatDateTime(request.requested_at)}
+                              </time>
+                            </div>
+                            <label className="block space-y-1 text-xs text-zinc-400">
+                              <span>{tx("Decision reason (required to reject)")}</span>
+                              <input
+                                type="text"
+                                maxLength={1000}
+                                value={adminSubscriptionReason}
+                                onChange={(event) =>
+                                  setAdminSubscriptionReason(event.target.value)
+                                }
+                                className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white"
+                              />
+                            </label>
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleAdminSubscriptionReview(
+                                    request,
+                                    "approve",
+                                  )
+                                }
+                                disabled={
+                                  Boolean(adminSubscriptionBusyId) ||
+                                  adminSubscriptionLoading
+                                }
+                                className="rounded-lg bg-emerald-700 px-3 py-2 text-xs font-medium text-white disabled:opacity-50"
+                              >
+                                {adminSubscriptionBusyId === request.request_id
+                                  ? tx("Processing…")
+                                  : tx("Approve")}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleAdminSubscriptionReview(
+                                    request,
+                                    "reject",
+                                  )
+                                }
+                                disabled={
+                                  Boolean(adminSubscriptionBusyId) ||
+                                  adminSubscriptionLoading ||
+                                  !adminSubscriptionReason.trim()
+                                }
+                                className="rounded-lg border border-rose-500/40 px-3 py-2 text-xs font-medium text-rose-200 disabled:opacity-50"
+                              >
+                                {tx("Reject")}
+                              </button>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </section>
+              )}
+
+              {backendSection === "fees" && (
+                <form
+                  onSubmit={handleDepositFeeConfigSubmit}
+                  className="space-y-4 rounded-2xl border border-zinc-800 bg-[#12141a] p-5"
+                >
+                  <div>
+                    <h2 className="font-semibold">
+                      {tx("Deposit Fee Settings")}
+                    </h2>
+                    <p className="mt-2 text-sm text-zinc-400">
+                      {depositFeeLoading
+                        ? tx("Loading…")
+                        : depositFeePercent === null
+                          ? tx("Deposit fee is not configured. New deposits are unavailable.")
+                          : `${tx("Current deposit fee")}: ${formatNumber(depositFeePercent, appLocale, { maximumFractionDigits: 4 })}%`}
+                    </p>
+                    {depositFeeError && (
+                      <p className="mt-2 text-sm text-rose-300" role="alert">
+                        {tx(depositFeeError)}
+                      </p>
+                    )}
+                  </div>
+                  <label
+                    htmlFor="admin-deposit-fee"
+                    className="block text-sm font-medium"
+                  >
+                    {tx("Deposit fee percentage")}
+                  </label>
+                  <div className="flex flex-wrap gap-3">
+                    <input
+                      id="admin-deposit-fee"
+                      type="number"
+                      min="0"
+                      max="99.9999"
+                      step="0.0001"
+                      value={adminDepositFeeDraft}
+                      onChange={(event) =>
+                        setAdminDepositFeeDraft(event.target.value)
+                      }
+                      disabled={depositFeeLoading || adminDepositFeeSaving}
+                      className="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white"
+                    />
+                    <button
+                      type="submit"
+                      disabled={depositFeeLoading || adminDepositFeeSaving}
+                      className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+                    >
+                      {adminDepositFeeSaving
+                        ? tx("Saving…")
+                        : tx("Save deposit fee")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void saveDepositFeeConfig(null)}
+                      disabled={depositFeeLoading || adminDepositFeeSaving}
+                      className="rounded-lg border border-zinc-700 px-4 py-2 text-sm text-zinc-200 disabled:opacity-50"
+                    >
+                      {tx("Clear and pause deposits")}
+                    </button>
+                  </div>
+                  <p className="text-xs text-zinc-500">
+                    {tx("Use a percentage from 0 to less than 100, with up to four decimal places.")}
+                  </p>
+                </form>
+              )}
 
               {backendOverview && (
                 <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -4024,7 +6270,17 @@ export default function CoinMasterApp() {
                                 </div>
                                 <div>
                                   <dt className="text-zinc-500">
-                                    {tx("CoinMaster processing fee (7%)")}
+                                    {tx("CoinMaster processing fee")}
+                                    {request.fee_percent !== null &&
+                                      request.fee_percent !== undefined &&
+                                      Number.isFinite(
+                                        Number(request.fee_percent),
+                                      ) &&
+                                      ` (${formatNumber(
+                                        Number(request.fee_percent),
+                                        appLocale,
+                                        { maximumFractionDigits: 4 },
+                                      )}%)`}
                                   </dt>
                                   <dd className="mt-1 text-zinc-200">
                                     {formatFinancialAmount(request.fee_amount)}{" "}
@@ -4067,91 +6323,6 @@ export default function CoinMasterApp() {
                             )}
                           </dl>
 
-                          {request.status === "pending" &&
-                            request.request_kind === "withdrawal" && (
-                              <div className="mt-4 flex flex-wrap gap-2 border-t border-zinc-800 pt-4">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleBackendRequestAction(
-                                      request,
-                                      "approve",
-                                    )
-                                  }
-                                  disabled={
-                                    backendBusyRequestId === request.request_id
-                                  }
-                                  className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
-                                >
-                                  {backendBusyRequestId === request.request_id
-                                    ? tx("Processing…")
-                                    : tx("Approve")}
-                                </button>
-                                {backendDeclineId === request.request_id ? (
-                                  <form
-                                    onSubmit={(event) => {
-                                      event.preventDefault();
-                                      handleBackendRequestAction(
-                                        request,
-                                        "decline",
-                                      );
-                                    }}
-                                    className="flex min-w-full flex-col gap-2 sm:min-w-0 sm:flex-row"
-                                  >
-                                    <label
-                                      className="sr-only"
-                                      htmlFor={`decline-reason-${request.request_id}`}
-                                    >
-                                      {tx("Decline reason")}
-                                    </label>
-                                    <input
-                                      id={`decline-reason-${request.request_id}`}
-                                      required
-                                      maxLength={1000}
-                                      value={backendDeclineReason}
-                                      onChange={(event) =>
-                                        setBackendDeclineReason(
-                                          event.target.value,
-                                        )
-                                      }
-                                      placeholder={tx("Enter decline reason")}
-                                      className="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-white"
-                                    />
-                                    <button
-                                      type="submit"
-                                      disabled={
-                                        backendBusyRequestId ===
-                                        request.request_id
-                                      }
-                                      className="rounded-lg bg-rose-600 px-3 py-2 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
-                                    >
-                                      {tx("Confirm decline")}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setBackendDeclineId(null);
-                                        setBackendDeclineReason("");
-                                      }}
-                                      className="rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-300"
-                                    >
-                                      {tx("Cancel")}
-                                    </button>
-                                  </form>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setBackendDeclineId(request.request_id);
-                                      setBackendDeclineReason("");
-                                    }}
-                                    className="rounded-lg border border-rose-500/40 px-3 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/10"
-                                  >
-                                    {tx("Decline")}
-                                  </button>
-                                )}
-                              </div>
-                            )}
                           {request.request_kind === "deposit" &&
                             request.status === "pending" && (
                               <div className="mt-4 flex flex-wrap gap-2 border-t border-zinc-800 pt-4">
@@ -4371,6 +6542,255 @@ export default function CoinMasterApp() {
           )}
           {activeTab === "dashboard" && (
             <div className="space-y-6 max-w-7xl mx-auto">
+              <section className="space-y-4 rounded-2xl border border-zinc-800/80 bg-[#12141a] p-5 shadow-xl">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h2 className="font-semibold text-base">
+                      {tx("Subscription & Trading Capital")}
+                    </h2>
+                    <p className="mt-1 text-xs text-zinc-400">
+                      {tx(
+                        "Subscription changes take effect only after administrator approval. Expiry never removes allocated trading capital or history.",
+                      )}
+                    </p>
+                  </div>
+                  {subscriptionLoading && (
+                    <span className="text-xs text-zinc-400" role="status">
+                      {tx("Loading…")}
+                    </span>
+                  )}
+                </div>
+                {subscriptionError && (
+                  <p
+                    className="rounded-lg border border-rose-500/30 bg-rose-500/5 p-3 text-xs text-rose-200"
+                    role="alert"
+                  >
+                    {tx(subscriptionError)}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSubscriptionLoading(true);
+                        setSubscriptionError("");
+                        setSubscriptionRefreshKey((key) => key + 1);
+                      }}
+                      className="ml-2 underline"
+                    >
+                      {tx("Retry")}
+                    </button>
+                  </p>
+                )}
+                {subscriptionActionMessage && (
+                  <p
+                    className="rounded-lg border border-blue-500/20 bg-blue-500/5 p-3 text-xs text-blue-200"
+                    role="status"
+                  >
+                    {tx(subscriptionActionMessage)}
+                  </p>
+                )}
+                {subscriptionStatus && (
+                  <>
+                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                      {[
+                        [
+                          "Effective plan",
+                          subscriptionStatus.effective_plan,
+                        ],
+                        [
+                          "Trading capital balance",
+                          formatCurrency(
+                            Number(subscriptionStatus.trading_balance),
+                            "USD",
+                          ),
+                        ],
+                        [
+                          "Highest capital allocation",
+                          formatCurrency(
+                            Number(
+                              subscriptionStatus.highest_capital_allocation,
+                            ),
+                            "USD",
+                          ),
+                        ],
+                        [
+                          "Subscription expires",
+                          subscriptionStatus.expires_at
+                            ? formatDateTime(subscriptionStatus.expires_at)
+                            : tx("No expiry"),
+                        ],
+                      ].map(([label, value]) => (
+                        <div
+                          key={label}
+                          className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3"
+                        >
+                          <p className="text-[10px] uppercase tracking-wide text-zinc-500">
+                            {tx(label)}
+                          </p>
+                          <p className="mt-1 text-sm font-semibold text-zinc-100">
+                            {label === "Effective plan"
+                              ? tx(
+                                  String(value).charAt(0).toUpperCase() +
+                                    String(value).slice(1),
+                                )
+                              : value}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                    {subscriptionStatus.pending_request && (
+                      <p className="rounded-lg border border-amber-500/20 bg-amber-500/5 p-3 text-xs text-amber-200">
+                        {tx("Pending subscription request")}:{" "}
+                        {subscriptionStatus.pending_request.request_kind} ·{" "}
+                        {subscriptionStatus.pending_request.requested_plan}
+                      </p>
+                    )}
+                    <div>
+                      <p className="mb-2 text-xs font-medium text-zinc-300">
+                        {tx("Request a plan change")}
+                      </p>
+                      <div className="flex flex-wrap gap-2">
+                        {["free", "starter", "pro", "advanced"]
+                          .filter(
+                            (planKey) =>
+                              planKey !== "free" ||
+                              subscriptionStatus.effective_plan !== "free",
+                          )
+                          .map((planKey) => {
+                            const isCurrent =
+                              planKey === subscriptionStatus.effective_plan &&
+                              planKey !== "free";
+                            const planLabel =
+                              planKey.charAt(0).toUpperCase() +
+                              planKey.slice(1);
+                            return (
+                              <button
+                                key={planKey}
+                                type="button"
+                                onClick={() =>
+                                  void handleSubscriptionRequest(planKey)
+                                }
+                                disabled={
+                                  subscriptionBusy ||
+                                  subscriptionLoading ||
+                                  Boolean(
+                                    subscriptionStatus.pending_request,
+                                  )
+                                }
+                                className="rounded-lg border border-zinc-700 px-3 py-2 text-left text-xs text-zinc-200 transition hover:border-blue-500/50 hover:bg-blue-500/5 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                <span className="block font-semibold">
+                                  {tx(isCurrent ? "Renew" : "Request")}{" "}
+                                  {tx(planLabel)}
+                                </span>
+                                <span className="mt-1 block text-[10px] text-zinc-400">
+                                  {formatCurrency(PLAN_PRICES[planKey], "USD")}{" "}
+                                  / {tx("Monthly")} ·{" "}
+                                  {formatCurrency(
+                                    PLAN_TRADING_CAPITAL[planKey],
+                                    "USD",
+                                  )}{" "}
+                                  {tx("capital allocation")}
+                                </span>
+                              </button>
+                            );
+                          })}
+                      </div>
+                      {subscriptionCheckoutPlan && (
+                        <form
+                          onSubmit={handleSubscriptionCheckoutSubmit}
+                          className="mt-3 grid gap-3 rounded-xl border border-blue-500/20 bg-blue-500/5 p-4 sm:grid-cols-2"
+                        >
+                          <div className="sm:col-span-2">
+                            <p className="text-xs font-semibold text-blue-200">
+                              {tx("Checkout")} · {tx(subscriptionCheckoutPlan[0].toUpperCase() + subscriptionCheckoutPlan.slice(1))}
+                            </p>
+                            <p className="mt-1 text-[11px] text-zinc-400">
+                              {formatCurrency(
+                                PLAN_PRICES[subscriptionCheckoutPlan],
+                                "USD",
+                              )}{" "}
+                              {tx("for one month")}. {tx(
+                                "No plan benefit or trading capital becomes active until an administrator approves the payment.",
+                              )}
+                            </p>
+                          </div>
+                          <label className="space-y-1 text-xs text-zinc-400">
+                            <span>{tx("Payment method")}</span>
+                            <select
+                              value={subscriptionPaymentMethod}
+                              onChange={(event) =>
+                                setSubscriptionPaymentMethod(event.target.value)
+                              }
+                              className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white"
+                            >
+                              <option value="bank_transfer">{tx("Bank transfer")}</option>
+                              <option value="card">{tx("Card payment reference")}</option>
+                              <option value="crypto_transfer">{tx("Crypto payment reference")}</option>
+                            </select>
+                          </label>
+                          <label className="space-y-1 text-xs text-zinc-400">
+                            <span>{tx("Account or payer name")}</span>
+                            <input
+                              type="text"
+                              required
+                              maxLength={120}
+                              value={subscriptionPaymentName}
+                              onChange={(event) =>
+                                setSubscriptionPaymentName(event.target.value)
+                              }
+                              className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white"
+                            />
+                          </label>
+                          <label className="space-y-1 text-xs text-zinc-400 sm:col-span-2">
+                            <span>{tx("Payment reference")}</span>
+                            <input
+                              type="text"
+                              required
+                              maxLength={180}
+                              value={subscriptionPaymentReference}
+                              onChange={(event) =>
+                                setSubscriptionPaymentReference(event.target.value)
+                              }
+                              placeholder={tx("Transaction, transfer, or receipt reference")}
+                              className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white"
+                            />
+                          </label>
+                          <div className="flex flex-wrap gap-2 sm:col-span-2">
+                            <button
+                              type="submit"
+                              disabled={subscriptionBusy}
+                              className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white disabled:opacity-50"
+                            >
+                              {subscriptionBusy
+                                ? tx("Submitting…")
+                                : tx("Submit payment for approval")}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setSubscriptionCheckoutPlan(null)}
+                              className="rounded-lg border border-zinc-700 px-4 py-2 text-xs text-zinc-300"
+                            >
+                              {tx("Cancel")}
+                            </button>
+                          </div>
+                        </form>
+                      )}
+                      {subscriptionStatus.pending_request && (
+                        <p className="mt-2 text-xs text-zinc-500">
+                          {tx(
+                            "A request is already awaiting review. Another change can be requested after it is decided.",
+                          )}
+                        </p>
+                      )}
+                    </div>
+                    <p className="text-[10px] leading-5 text-zinc-500">
+                      {tx(
+                        "Trading is currently a preview and does not execute orders or manage positions. Plan restrictions will apply to new orders when server-side trading is available; existing balances and history are preserved.",
+                      )}
+                    </p>
+                  </>
+                )}
+              </section>
+
               {/* TOP MARKETS */}
               <div className="bg-[#12141a] border border-zinc-800/80 rounded-2xl p-5 shadow-xl">
                 <div className="flex justify-between items-center mb-4">
@@ -4500,6 +6920,8 @@ export default function CoinMasterApp() {
                               {renderTransactionStatusBadge(
                                 transaction.status,
                                 tx,
+                                transaction.type === "deposit" &&
+                                  transaction.status === "pending",
                               )}
                             </td>
                             <td className="py-3 text-zinc-500">
@@ -4565,26 +6987,25 @@ export default function CoinMasterApp() {
                   </div>
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <div>
-                      <label
-                        htmlFor="trade-quick-quantity"
-                        className="text-[10px] text-zinc-400 font-medium uppercase"
-                      >
-                        {tradeAction === "convert"
-                          ? `${tx("From asset")}: ${selectedAsset.symbol}`
-                          : `${selectedAsset.symbol} ${tx("quantity")}`}
-                      </label>
-                      <input
-                        id="trade-quick-quantity"
-                        type="number"
-                        min="0"
-                        step="any"
-                        placeholder={tx("0")}
-                        value={tradeAmount}
-                        onChange={(e) => setTradeAmount(e.target.value)}
-                        className="mt-1 w-full bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500 font-mono"
-                      />
-                    </div>
+                    <AssetAmountEntry
+                      id="trade-quick-quantity"
+                      label={
+                        tradeAction === "convert"
+                          ? "From asset"
+                          : "Asset quantity"
+                      }
+                      asset={selectedAsset.symbol}
+                      displayCurrency={displayCurrency}
+                      assetPrice={getCryptoPrice(
+                        cryptoPrices,
+                        selectedAsset.symbol,
+                        currencyKey,
+                      )}
+                      amount={tradeAmount}
+                      onAmountChange={setTradeAmount}
+                      translate={tx}
+                      className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs font-mono text-white focus:border-blue-500 focus:outline-none"
+                    />
                     <div>
                       <p className="text-[10px] text-zinc-400 font-medium uppercase">
                         {tx(
@@ -4676,33 +7097,140 @@ export default function CoinMasterApp() {
 
           {activeTab === "markets" && (
             <section className="mx-auto max-w-7xl space-y-6">
-              <div>
-                <h1 className="text-xl font-bold">{tx("Crypto markets")}</h1>
-                <p className="mt-1 text-xs text-zinc-400">
-                  {tx("Public reference prices from CoinGecko in")}{" "}
-                  {displayCurrency}.
-                  {pricesUpdatedAt
-                    ? ` ${tx("Last updated")} ${formatDateTime(pricesUpdatedAt)}.`
-                    : tx(" Waiting for the first price update.")}
-                </p>
+              <div className="flex flex-wrap items-end justify-between gap-3">
+                <div>
+                  <h1 className="text-xl font-bold">{tx("Crypto Market Overview")}</h1>
+                  <p className="mt-1 text-xs text-zinc-400">
+                    {tx("Live cryptocurrency market data from CoinGecko")}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMarketRefreshKey((key) => key + 1)}
+                  disabled={marketLoading}
+                  className="rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-300 disabled:opacity-50"
+                >
+                  {marketLoading ? tx("Refreshing…") : tx("Refresh")}
+                </button>
               </div>
-              {priceError && (
+              {marketError && (
                 <div
                   className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-4 text-xs text-amber-200"
                   role="status"
                 >
-                  <p>{tx(priceError)}</p>
+                  <p>{tx(marketError)}</p>
                   <button
                     type="button"
-                    onClick={() => setPriceRefreshKey((key) => key + 1)}
+                    onClick={() => setMarketRefreshKey((key) => key + 1)}
                     className="mt-2 underline"
                   >
-                    {tx("Retry price update")}
+                    {tx("Retry")}
                   </button>
                 </div>
               )}
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                {[
+                  [
+                    "Market capitalisation",
+                    marketGlobal?.total_market_cap?.[displayCurrency.toLowerCase()],
+                    "currency",
+                  ],
+                  [
+                    "24h volume",
+                    marketGlobal?.total_volume?.[displayCurrency.toLowerCase()],
+                    "currency",
+                  ],
+                  [
+                    "BTC dominance",
+                    marketGlobal?.market_cap_percentage?.btc,
+                    "percent",
+                  ],
+                  [
+                    "Active cryptocurrencies",
+                    marketGlobal?.active_cryptocurrencies,
+                    "number",
+                  ],
+                ].map(([label, value, format]) => (
+                  <div key={label} className="rounded-xl border border-zinc-800 bg-[#12141a] p-4">
+                    <p className="text-[10px] uppercase tracking-wide text-zinc-500">{tx(label)}</p>
+                    <p className="mt-2 text-lg font-semibold text-zinc-100">
+                      {value == null
+                        ? marketLoading
+                          ? tx("Loading…")
+                          : tx("Unavailable")
+                        : format === "currency"
+                          ? formatCurrency(Number(value), displayCurrency)
+                          : format === "percent"
+                            ? `${formatNumber(Number(value), appLocale, { maximumFractionDigits: 2 })}%`
+                            : formatNumber(Number(value), appLocale, { maximumFractionDigits: 0 })}
+                    </p>
+                  </div>
+                ))}
+              </div>
+              <div className="grid gap-3 lg:grid-cols-2">
+                {[
+                  ["Top gainers", marketCoins.filter((coin) => Number(coin.price_change_percentage_24h) > 0).sort((a, b) => b.price_change_percentage_24h - a.price_change_percentage_24h).slice(0, 5), "text-emerald-400"],
+                  ["Top losers", marketCoins.filter((coin) => Number(coin.price_change_percentage_24h) < 0).sort((a, b) => a.price_change_percentage_24h - b.price_change_percentage_24h).slice(0, 5), "text-rose-400"],
+                ].map(([label, coins, changeClass]) => (
+                  <div key={label} className="rounded-2xl border border-zinc-800 bg-[#12141a] p-4">
+                    <h2 className="text-sm font-semibold">{tx(label)}</h2>
+                    <div className="mt-3 space-y-2">
+                      {coins.length === 0 ? (
+                        <p className="text-xs text-zinc-500">{tx("No market data")}</p>
+                      ) : coins.map((coin) => (
+                        <button
+                          key={coin.id}
+                          type="button"
+                          onClick={() => handleMarketCoinSelect(coin)}
+                          className="flex w-full items-center justify-between rounded-lg px-2 py-2 text-xs hover:bg-zinc-800/60"
+                        >
+                          <span className="text-zinc-200">{coin.name} <span className="text-zinc-500">{coin.symbol?.toUpperCase()}</span></span>
+                          <span className={`font-mono ${changeClass}`}>
+                            {coin.price_change_percentage_24h >= 0 ? "+" : ""}
+                            {formatNumber(Number(coin.price_change_percentage_24h), appLocale, { maximumFractionDigits: 2 })}%
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="grid gap-3 md:grid-cols-[minmax(220px,1fr)_180px_220px]">
+                <label className="relative">
+                  <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+                  <input
+                    type="search"
+                    value={marketSearch}
+                    onChange={(event) => setMarketSearch(event.target.value)}
+                    placeholder={tx("Search coins")}
+                    className="w-full rounded-xl border border-zinc-800 bg-[#12141a] py-2.5 pl-9 pr-3 text-xs text-white"
+                  />
+                </label>
+                <select
+                  value={marketFilter}
+                  onChange={(event) => setMarketFilter(event.target.value)}
+                  className="rounded-xl border border-zinc-800 bg-[#12141a] px-3 py-2.5 text-xs text-white"
+                >
+                  <option value="all">{tx("All coins")}</option>
+                  <option value="gainers">{tx("24h gainers")}</option>
+                  <option value="losers">{tx("24h losers")}</option>
+                  <option value="top10">{tx("Top 10 by market cap")}</option>
+                </select>
+                <select
+                  value={marketSort}
+                  onChange={(event) => setMarketSort(event.target.value)}
+                  className="rounded-xl border border-zinc-800 bg-[#12141a] px-3 py-2.5 text-xs text-white"
+                >
+                  <option value="market_cap_desc">{tx("Market cap: high to low")}</option>
+                  <option value="market_cap_asc">{tx("Market cap: low to high")}</option>
+                  <option value="price_desc">{tx("Price: high to low")}</option>
+                  <option value="price_asc">{tx("Price: low to high")}</option>
+                  <option value="change_desc">{tx("24h change: high to low")}</option>
+                  <option value="change_asc">{tx("24h change: low to high")}</option>
+                </select>
+              </div>
               <div className="overflow-x-auto rounded-2xl border border-zinc-800 bg-[#12141a]">
-                <table className="w-full min-w-[640px] text-left text-xs">
+                <table className="w-full min-w-[760px] text-left text-xs">
                   <thead className="text-zinc-500">
                     <tr className="border-b border-zinc-800">
                       <th className="px-4 py-3 font-medium">{tx("Asset")}</th>
@@ -4712,72 +7240,133 @@ export default function CoinMasterApp() {
                       <th className="px-4 py-3 text-right font-medium">
                         {tx("24h change")}
                       </th>
+                      <th className="px-4 py-3 text-right font-medium">{tx("Market cap")}</th>
+                      <th className="px-4 py-3 text-right font-medium">{tx("24h volume")}</th>
                       <th className="px-4 py-3 text-right font-medium">
                         {tx("Action")}
                       </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-800/70">
-                    {PRICED_CRYPTO_ASSETS.map((asset) => {
-                      const quote = cryptoPrices[asset.id]?.[displayCurrency];
-                      return (
-                        <tr key={asset.id}>
+                    {marketCoins
+                      .filter((coin) => {
+                        const query = marketSearch.trim().toLowerCase();
+                        if (query && !`${coin.name} ${coin.symbol}`.toLowerCase().includes(query)) return false;
+                        if (marketFilter === "gainers") return coin.price_change_percentage_24h > 0;
+                        if (marketFilter === "losers") return coin.price_change_percentage_24h < 0;
+                        if (marketFilter === "top10") return coin.market_cap_rank <= 10;
+                        return true;
+                      })
+                      .sort((a, b) => {
+                        if (marketSort === "market_cap_asc") return a.market_cap - b.market_cap;
+                        if (marketSort === "price_desc") return b.current_price - a.current_price;
+                        if (marketSort === "price_asc") return a.current_price - b.current_price;
+                        if (marketSort === "change_desc") return b.price_change_percentage_24h - a.price_change_percentage_24h;
+                        if (marketSort === "change_asc") return a.price_change_percentage_24h - b.price_change_percentage_24h;
+                        return b.market_cap - a.market_cap;
+                      })
+                      .map((coin) => (
+                        <tr key={coin.id}>
                           <td className="px-4 py-4">
-                            <p className="font-semibold text-zinc-100">
-                              {asset.name}
-                            </p>
-                            <p className="mt-1 text-zinc-500">{asset.symbol}</p>
+                            <button type="button" onClick={() => handleMarketCoinSelect(coin)} className="text-left">
+                              <p className="font-semibold text-zinc-100">{coin.name}</p>
+                              <p className="mt-1 text-zinc-500">{coin.symbol?.toUpperCase()} · #{coin.market_cap_rank}</p>
+                            </button>
                           </td>
                           <td className="px-4 py-4 text-right font-mono text-zinc-200">
-                            {quote
-                              ? formatCurrency(quote.price, displayCurrency)
-                              : priceLoading
-                                ? tx("Loading…")
-                                : tx("Unavailable")}
+                            {formatCurrency(Number(coin.current_price), displayCurrency)}
                           </td>
                           <td
                             className={`px-4 py-4 text-right font-mono ${
-                              quote?.change === null ||
-                              quote?.change === undefined
+                              coin.price_change_percentage_24h == null
                                 ? "text-zinc-500"
-                                : quote.change >= 0
+                                : coin.price_change_percentage_24h >= 0
                                   ? "text-emerald-400"
                                   : "text-rose-400"
                             }`}
                           >
-                            {quote?.change === null ||
-                            quote?.change === undefined
+                            {coin.price_change_percentage_24h == null
                               ? tx("Unavailable")
-                              : `${quote.change >= 0 ? "+" : ""}${formatNumber(
-                                  Math.abs(quote.change),
-                                  appLocale,
-                                  {
-                                    minimumFractionDigits: 2,
-                                    maximumFractionDigits: 2,
-                                  },
-                                )}%`}
+                              : `${coin.price_change_percentage_24h >= 0 ? "+" : ""}${formatNumber(Number(coin.price_change_percentage_24h), appLocale, { maximumFractionDigits: 2 })}%`}
                           </td>
+                          <td className="px-4 py-4 text-right font-mono text-zinc-300">{formatCurrency(Number(coin.market_cap), displayCurrency)}</td>
+                          <td className="px-4 py-4 text-right font-mono text-zinc-300">{formatCurrency(Number(coin.total_volume), displayCurrency)}</td>
                           <td className="px-4 py-4 text-right">
                             <button
                               type="button"
-                              onClick={() => {
-                                setSelectedAsset({
-                                  symbol: asset.symbol,
-                                  name: asset.name,
-                                });
-                                navigateToTab("trade");
-                              }}
+                              onClick={() => handleMarketCoinSelect(coin)}
                               className="rounded-lg border border-blue-500/30 px-3 py-2 text-blue-300 hover:bg-blue-500/10"
                             >
-                              {tx("View")}
+                              {tx("Details")}
                             </button>
                           </td>
                         </tr>
-                      );
-                    })}
+                      ))}
                   </tbody>
                 </table>
               </div>
+              {selectedMarketCoin && (
+                <div className="rounded-2xl border border-zinc-800 bg-[#12141a] p-5">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <div>
+                        <h2 className="font-semibold">{selectedMarketCoin.name}</h2>
+                        <p className="text-xs text-zinc-500">{selectedMarketCoin.symbol?.toUpperCase()} · #{selectedMarketCoin.market_cap_rank}</p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMarketChart([]);
+                        setMarketChartError("");
+                        setSelectedMarketCoin(null);
+                      }}
+                      className="rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-300"
+                    >
+                      {tx("Close")}
+                    </button>
+                  </div>
+                  <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    {[
+                      ["Price", formatCurrency(Number(selectedMarketCoin.current_price), displayCurrency)],
+                      ["24h change", `${selectedMarketCoin.price_change_percentage_24h >= 0 ? "+" : ""}${formatNumber(Number(selectedMarketCoin.price_change_percentage_24h), appLocale, { maximumFractionDigits: 2 })}%`],
+                      ["Market cap", formatCurrency(Number(selectedMarketCoin.market_cap), displayCurrency)],
+                      ["24h volume", formatCurrency(Number(selectedMarketCoin.total_volume), displayCurrency)],
+                    ].map(([label, value]) => (
+                      <div key={label} className="rounded-xl border border-zinc-800 bg-zinc-950/50 p-3">
+                        <p className="text-[10px] uppercase text-zinc-500">{tx(label)}</p>
+                        <p className="mt-1 text-sm font-semibold text-zinc-100">{value}</p>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="mt-4 h-64 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+                    {marketChartLoading ? (
+                      <div className="flex h-full items-center justify-center text-xs text-zinc-500">{tx("Loading 7-day chart…")}</div>
+                    ) : marketChartError ? (
+                      <div className="flex h-full items-center justify-center text-xs text-amber-300">{tx(marketChartError)}</div>
+                    ) : marketChart.length > 1 ? (
+                      (() => {
+                        const values = marketChart.map((point) => Number(point[1])).filter(Number.isFinite);
+                        const min = Math.min(...values);
+                        const max = Math.max(...values);
+                        const range = max - min || 1;
+                        const points = values.map((value, index) => {
+                          const x = (index / Math.max(values.length - 1, 1)) * 100;
+                          const y = 100 - ((value - min) / range) * 100;
+                          return `${x},${y}`;
+                        }).join(" ");
+                        return (
+                          <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="h-full w-full" role="img" aria-label={tx("Seven-day crypto price chart")}>
+                            <polyline fill="none" stroke="#3b82f6" strokeWidth="1.2" vectorEffect="non-scaling-stroke" points={points} />
+                          </svg>
+                        );
+                      })()
+                    ) : (
+                      <div className="flex h-full items-center justify-center text-xs text-zinc-500">{tx("Chart unavailable")}</div>
+                    )}
+                  </div>
+                </div>
+              )}
             </section>
           )}
 
@@ -4899,21 +7488,20 @@ export default function CoinMasterApp() {
                   )}
                 </div>
                 <div>
-                  <label
-                    htmlFor="trade-quantity"
-                    className="text-xs text-zinc-400"
-                  >
-                    {tx("Asset quantity")}
-                  </label>
-                  <input
+                  <AssetAmountEntry
                     id="trade-quantity"
-                    type="number"
-                    min="0"
-                    step="any"
-                    value={tradeAmount}
-                    onChange={(event) => setTradeAmount(event.target.value)}
-                    placeholder={tx("Enter an amount")}
-                    className="mt-1 w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2.5 font-mono text-xs text-white"
+                    label="Asset quantity"
+                    asset={selectedAsset.symbol}
+                    displayCurrency={displayCurrency}
+                    assetPrice={getCryptoPrice(
+                      cryptoPrices,
+                      selectedAsset.symbol,
+                      currencyKey,
+                    )}
+                    amount={tradeAmount}
+                    onAmountChange={setTradeAmount}
+                    translate={tx}
+                    className="min-w-0 flex-1 rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2.5 font-mono text-xs text-white"
                   />
                 </div>
                 <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-4">
@@ -4982,6 +7570,225 @@ export default function CoinMasterApp() {
                   </p>
                 )}
               </div>
+            </section>
+          )}
+
+          {activeTab === "bot" && (
+            <section className="mx-auto max-w-7xl space-y-6">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h1 className="text-xl font-bold">{tx("Automated Bot")}</h1>
+                  <p className="mt-1 text-xs text-zinc-400">
+                    {tx("Server-authorized internal positions using approved virtual trading capital")}
+                  </p>
+                </div>
+                {botLoading && (
+                  <span className="text-xs text-zinc-400" role="status">
+                    {tx("Loading…")}
+                  </span>
+                )}
+              </div>
+
+              {botError && (
+                <p className="rounded-xl border border-rose-500/30 bg-rose-500/5 p-4 text-xs text-rose-200" role="alert">
+                  {tx(botError)}
+                </p>
+              )}
+              {botMessage && (
+                <p className="rounded-xl border border-blue-500/20 bg-blue-500/5 p-4 text-xs text-blue-200" role="status">
+                  {tx(botMessage)}
+                </p>
+              )}
+
+              {botStatus ? (
+                <>
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    {[
+                      ["Bot status", botStatus.bot?.state],
+                      ["Effective plan", botStatus.subscription?.effective_plan],
+                      ["Allocated capital", formatCurrency(Number(botStatus.trading_account?.highest_capital_allocation || 0), "USD")],
+                      ["Realized P&L", formatCurrency(Number(botStatus.bot?.realized_pnl || 0), "USD")],
+                    ].map(([label, value]) => (
+                      <div key={label} className="rounded-xl border border-zinc-800 bg-[#12141a] p-4">
+                        <p className="text-[10px] uppercase tracking-wide text-zinc-500">{tx(label)}</p>
+                        <p className="mt-2 text-sm font-semibold text-zinc-100">
+                          {typeof value === "string" && ["running", "paused", "stopped", "free", "starter", "pro", "advanced"].includes(value)
+                            ? tx(value[0].toUpperCase() + value.slice(1))
+                            : value}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+
+                  {botStatus.bot?.pause_reason && (
+                    <p className="rounded-xl border border-amber-500/20 bg-amber-500/5 p-3 text-xs text-amber-200">
+                      {tx("Pause reason")}: {tx(botStatus.bot.pause_reason)}
+                    </p>
+                  )}
+
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleBotControl("start")}
+                      disabled={botBusy || botStatus.bot?.state === "running" || botStatus.subscription?.effective_plan === "free"}
+                      className="rounded-lg bg-emerald-700 px-4 py-2 text-xs font-medium text-white disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {tx("Start")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleBotControl("pause")}
+                      disabled={botBusy || botStatus.bot?.state === "paused"}
+                      className="rounded-lg border border-amber-500/40 px-4 py-2 text-xs font-medium text-amber-200 disabled:opacity-50"
+                    >
+                      {tx("Pause")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleBotControl("stop")}
+                      disabled={botBusy || botStatus.bot?.state === "stopped"}
+                      className="rounded-lg border border-rose-500/40 px-4 py-2 text-xs font-medium text-rose-200 disabled:opacity-50"
+                    >
+                      {tx("Stop")}
+                    </button>
+                  </div>
+
+                  <form
+                    onSubmit={handleBotConfigSubmit}
+                    className="space-y-4 rounded-2xl border border-zinc-800 bg-[#12141a] p-5"
+                  >
+                    <h2 className="font-semibold">{tx("Starting strategy rules")}</h2>
+                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                      {[
+                        ["fast_ema_period", "Fast EMA periods", "2", "50", "1"],
+                        ["slow_ema_period", "Slow EMA periods", "3", "100", "1"],
+                        ["stop_loss_pct", "Stop-loss percent", "0.1", "2", "0.1"],
+                        ["take_profit_pct", "Take-profit percent", "0.1", "4", "0.1"],
+                        ["risk_per_trade_pct", "Risk per trade percent", "0.1", "1", "0.1"],
+                        ["daily_loss_pause_pct", "Daily loss pause percent", "0.1", "3", "0.1"],
+                        ["abnormal_move_pct", "Abnormal move threshold percent", "0.1", "10", "0.1"],
+                      ].map(([key, label, min, max, step]) => (
+                        <label key={key} className="space-y-1 text-[11px] text-zinc-400">
+                          <span>{tx(label)}</span>
+                          <input
+                            type="number"
+                            min={min}
+                            max={max}
+                            step={step}
+                            required
+                            value={String(
+                              botConfigDraft[key] ??
+                                botStatus.bot?.[key] ??
+                                BOT_CONFIG_DEFAULTS[key],
+                            )}
+                            onChange={(event) =>
+                              setBotConfigDraft((current) => ({
+                                ...current,
+                                [key]: event.target.value,
+                              }))
+                            }
+                            className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-white"
+                          />
+                        </label>
+                      ))}
+                      <div className="space-y-1 text-[11px] text-zinc-400">
+                        <span className="block">{tx("Timeframe")}</span>
+                        <p className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-zinc-200">{tx("1 hour (fixed)")}</p>
+                      </div>
+                      <div className="space-y-1 text-[11px] text-zinc-400">
+                        <span className="block">{tx("Maximum positions")}</span>
+                        <p className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-zinc-200">{botStatus.bot?.max_positions || 0} · {tx("determined by plan")}</p>
+                      </div>
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={botConfigSaving}
+                      className="rounded-lg border border-blue-500/40 px-4 py-2 text-xs font-medium text-blue-200 disabled:opacity-50"
+                    >
+                      {botConfigSaving ? tx("Saving…") : tx("Save strategy settings")}
+                    </button>
+                    <p className="mt-3 text-[10px] leading-5 text-zinc-500">
+                      {tx("Proposed starting rules are configurable but not yet backtested or enabled for autonomous operation. No external exchange, blockchain, or real-money order is connected.")}
+                    </p>
+                  </form>
+
+                  <div className="rounded-2xl border border-zinc-800 bg-[#12141a] p-5">
+                    <h2 className="font-semibold">{tx("Open positions")}</h2>
+                    {botStatus.open_trades?.length ? (
+                      <div className="mt-3 overflow-x-auto">
+                        <table className="w-full min-w-[780px] text-left text-xs">
+                          <thead className="text-zinc-500">
+                            <tr className="border-b border-zinc-800">
+                              <th className="px-3 py-2">{tx("Asset")}</th>
+                              <th className="px-3 py-2 text-right">{tx("Entry")}</th>
+                              <th className="px-3 py-2 text-right">{tx("Current")}</th>
+                              <th className="px-3 py-2 text-right">{tx("Stop")}</th>
+                              <th className="px-3 py-2 text-right">{tx("Target")}</th>
+                              <th className="px-3 py-2 text-right">{tx("Unrealized P&L")}</th>
+                              <th className="px-3 py-2 text-right">{tx("Action")}</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-zinc-800/70">
+                            {botStatus.open_trades.map((trade) => (
+                              <tr key={trade.trade_id}>
+                                <td className="px-3 py-3">
+                                  <p className="font-semibold text-zinc-100">{trade.coin_symbol}</p>
+                                  <p className="mt-1 text-zinc-500">{trade.coin_id}</p>
+                                </td>
+                                <td className="px-3 py-3 text-right font-mono">{formatCurrency(Number(trade.entry_price), "USD")}</td>
+                                <td className="px-3 py-3 text-right font-mono">{formatCurrency(Number(trade.current_price || trade.entry_price), "USD")}</td>
+                                <td className="px-3 py-3 text-right font-mono">{formatCurrency(Number(trade.stop_loss_price), "USD")}</td>
+                                <td className="px-3 py-3 text-right font-mono">{formatCurrency(Number(trade.take_profit_price), "USD")}</td>
+                                <td className={`px-3 py-3 text-right font-mono ${Number(trade.unrealized_pnl) >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                                  {formatCurrency(Number(trade.unrealized_pnl), "USD")}
+                                </td>
+                                <td className="px-3 py-3 text-right">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleCloseBotTrade(trade)}
+                                    disabled={botBusy}
+                                    className="rounded-lg border border-rose-500/40 px-3 py-2 text-[11px] text-rose-200 disabled:opacity-50"
+                                  >
+                                    {tx("Close")}
+                                  </button>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : (
+                      <p className="mt-3 text-xs text-zinc-500">{tx("No open internal positions")}</p>
+                    )}
+                  </div>
+
+                  <div className="rounded-2xl border border-zinc-800 bg-[#12141a] p-5">
+                    <h2 className="font-semibold">{tx("Trading history")}</h2>
+                    {botStatus.history?.length ? (
+                      <div className="mt-3 divide-y divide-zinc-800/70">
+                        {botStatus.history.slice(0, 20).map((trade) => (
+                          <div key={trade.trade_id} className="grid gap-2 py-3 text-xs sm:grid-cols-[1fr_1fr_1fr]">
+                            <div>
+                              <p className="font-medium text-zinc-200">{trade.coin_symbol}</p>
+                              <p className="mt-1 text-zinc-500">{trade.close_reason?.replaceAll("_", " ")}</p>
+                            </div>
+                            <p className="text-zinc-400">{formatDateTime(trade.closed_at)}</p>
+                            <p className={`sm:text-right font-mono ${Number(trade.realized_pnl) >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                              {formatCurrency(Number(trade.realized_pnl), "USD")}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="mt-3 text-xs text-zinc-500">{tx("No closed bot trades")}</p>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <p className="rounded-2xl border border-zinc-800 bg-[#12141a] p-5 text-xs text-zinc-400">
+                  {botLoading ? tx("Loading…") : tx("Bot status is unavailable")}
+                </p>
+              )}
             </section>
           )}
 
@@ -5139,6 +7946,8 @@ export default function CoinMasterApp() {
                                 {renderTransactionStatusBadge(
                                   transaction.status,
                                   tx,
+                                  transaction.type === "deposit" &&
+                                    transaction.status === "pending",
                                 )}
                               </td>
                               <td className="px-4 py-4 text-right text-zinc-400">
@@ -5202,9 +8011,24 @@ export default function CoinMasterApp() {
                                         </div>
                                         <div>
                                           <p className="text-zinc-500">
-                                            {tx(
-                                              "CoinMaster processing fee (7%)",
-                                            )}
+                                            {tx("CoinMaster processing fee")}
+                                            {transaction.fee_percent !== null &&
+                                              transaction.fee_percent !==
+                                                undefined &&
+                                              Number.isFinite(
+                                                Number(
+                                                  transaction.fee_percent,
+                                                ),
+                                              ) &&
+                                              ` (${formatNumber(
+                                                Number(
+                                                  transaction.fee_percent,
+                                                ),
+                                                appLocale,
+                                                {
+                                                  maximumFractionDigits: 4,
+                                                },
+                                              )}%)`}
                                           </p>
                                           <p className="mt-1 font-mono text-zinc-200">
                                             {formatFinancialAmount(
@@ -5225,6 +8049,28 @@ export default function CoinMasterApp() {
                                           </p>
                                         </div>
                                       </>
+                                    )}
+                                  {transaction.type === "deposit" &&
+                                    transaction.network && (
+                                      <div>
+                                        <p className="text-zinc-500">
+                                          {tx("Network")}
+                                        </p>
+                                        <p className="mt-1 text-zinc-200">
+                                          {transaction.network}
+                                        </p>
+                                      </div>
+                                    )}
+                                  {transaction.type === "deposit" &&
+                                    transaction.destination_address && (
+                                      <div className="sm:col-span-2">
+                                        <p className="text-zinc-500">
+                                          {tx("Deposit address")}
+                                        </p>
+                                        <p className="mt-1 break-all font-mono text-zinc-200">
+                                          {transaction.destination_address}
+                                        </p>
+                                      </div>
                                     )}
                                   {transaction.type === "withdrawal" &&
                                     transaction.gross_amount !== null &&
@@ -5281,6 +8127,8 @@ export default function CoinMasterApp() {
                                       {renderTransactionStatusBadge(
                                         transaction.status,
                                         tx,
+                                        transaction.type === "deposit" &&
+                                          transaction.status === "pending",
                                       )}
                                     </div>
                                   </div>
@@ -5530,7 +8378,8 @@ export default function CoinMasterApp() {
                           watchlistOwnerId !== user.id ||
                           watchlistLoading ||
                           watchlistSaving ||
-                          Boolean(watchlistError)
+                          Boolean(watchlistError) ||
+                          !priceCurrencyCodes.includes(displayCurrency)
                         }
                         aria-pressed={isWatched}
                         className={`rounded-lg border px-3 py-2 text-xs transition ${
@@ -5731,6 +8580,14 @@ export default function CoinMasterApp() {
                     {tx("Add alert")}
                   </button>
                 </form>
+                {priceCurrencyCodes.length > 0 &&
+                  !priceCurrencyCodes.includes(displayCurrency) && (
+                    <p className="mt-3 text-xs text-amber-300" role="status">
+                      {tx(
+                        "Price alerts are unavailable in this currency. Choose a currency supported by the public price feed.",
+                      )}
+                    </p>
+                  )}
 
                 {watchlistLoading ||
                 (watchlistError &&
@@ -5856,6 +8713,116 @@ export default function CoinMasterApp() {
               >
                 {tx("View support information")}
               </button>
+            </section>
+          )}
+
+          {activeTab === "settings" && (
+            <section className="mx-auto max-w-3xl space-y-6">
+              <div>
+                <h1 className="text-xl font-bold">{tx("Account Settings")}</h1>
+                <p className="mt-1 text-xs text-zinc-400">
+                  {tx("Manage your profile and regional display preferences")}
+                </p>
+              </div>
+              {accountProfileLoading ? (
+                <div className="rounded-2xl border border-zinc-800 bg-[#12141a] p-5 text-xs text-zinc-400">
+                  {tx("Loading account preferences…")}
+                </div>
+              ) : accountProfile ? (
+                <form
+                  onSubmit={handleAccountPreferencesSave}
+                  className="space-y-5 rounded-2xl border border-zinc-800 bg-[#12141a] p-5"
+                >
+                  {accountProfileError && (
+                    <p className="rounded-lg border border-rose-500/30 bg-rose-500/5 p-3 text-xs text-rose-200" role="alert">
+                      {tx(accountProfileError)}
+                    </p>
+                  )}
+                  {accountProfileMessage && (
+                    <p className="rounded-lg border border-emerald-500/20 bg-emerald-500/5 p-3 text-xs text-emerald-200" role="status">
+                      {tx(accountProfileMessage)}
+                    </p>
+                  )}
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    {[
+                      ["First name", accountProfile.first_name],
+                      ["Last name", accountProfile.last_name],
+                      ["Username", accountProfile.username ? `@${accountProfile.username}` : ""],
+                      ["Date of birth", accountProfile.date_of_birth],
+                    ].map(([label, value]) => (
+                      <div key={label}>
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">{tx(label)}</p>
+                        <p className="mt-1 rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2.5 text-xs text-zinc-300">{value || tx("Not set")}</p>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <label className="space-y-1 text-xs text-zinc-400">
+                      <span>{tx("Country")}</span>
+                      <select
+                        value={accountProfile.country_code || ""}
+                        onChange={(event) =>
+                          setAccountProfile((current) => ({
+                            ...(current || {}),
+                            country_code: normalizeCountryCode(event.target.value),
+                          }))
+                        }
+                        className="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2.5 text-white"
+                      >
+                        <option value="">{tx("Select country")}</option>
+                        {COUNTRY_OPTIONS.map(({ code, name }) => (
+                          <option key={code} value={code}>{tx(name)}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="space-y-1 text-xs text-zinc-400">
+                      <span>{tx("Language")}</span>
+                      <select
+                        value={accountProfile.preferred_language || "English"}
+                        onChange={(event) =>
+                          setAccountProfile((current) => ({
+                            ...(current || {}),
+                            preferred_language: event.target.value,
+                          }))
+                        }
+                        className="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2.5 text-white"
+                      >
+                        {LANDING_LANGUAGES.map((language) => (
+                          <option key={language.value} value={language.value}>{tx(language.label)}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="space-y-1 text-xs text-zinc-400 sm:col-span-2">
+                      <span>{tx("Display currency")}</span>
+                      <select
+                        value={accountProfile.currency_code || "USD"}
+                        onChange={(event) =>
+                          setAccountProfile((current) => ({
+                            ...(current || {}),
+                            currency_code: event.target.value,
+                          }))
+                        }
+                        className="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2.5 text-white"
+                      >
+                        {DISPLAY_CURRENCY_OPTIONS.map((currency) => (
+                          <option key={currency.code} value={currency.code}>{currency.code} — {currency.name}</option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={accountProfileSaving}
+                    className="rounded-lg bg-blue-600 px-4 py-2.5 text-xs font-medium text-white disabled:opacity-50"
+                  >
+                    {accountProfileSaving ? tx("Saving…") : tx("Save preferences")}
+                  </button>
+                </form>
+              ) : (
+                <p className="rounded-2xl border border-zinc-800 bg-[#12141a] p-5 text-xs text-rose-300" role="alert">
+                  {tx(accountProfileError || "Account preferences could not be loaded.")}
+                </p>
+              )}
             </section>
           )}
 
@@ -6214,9 +9181,12 @@ export default function CoinMasterApp() {
                         onChange={handleDisplayCurrencyChange}
                         className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-white focus:border-blue-500 focus:outline-none"
                       >
-                        {DISPLAY_CURRENCIES.map((currency) => (
-                          <option key={currency} value={currency}>
-                            {currency}
+                        {DISPLAY_CURRENCY_OPTIONS.map((currency) => (
+                          <option key={currency.code} value={currency.code}>
+                            {currency.code} — {currency.name}
+                            {!priceCurrencyCodes.includes(currency.code)
+                              ? ` (${tx("prices unavailable")})`
+                              : ""}
                           </option>
                         ))}
                       </select>
@@ -6322,8 +9292,13 @@ export default function CoinMasterApp() {
                 {walletSubTab === "deposit" && (
                   <div className="mx-auto max-w-xl space-y-6">
                     <h2 className="text-lg font-semibold">{tx("Deposit")}</h2>
-                    <div className="grid grid-cols-3 gap-2">
-                      {["Asset", "Amount", "Review"].map((label, index) => (
+                    <div className="grid grid-cols-4 gap-2">
+                      {[
+                        "Asset & network",
+                        "Amount",
+                        "Reference",
+                        "Review",
+                      ].map((label, index) => (
                         <div
                           key={label}
                           aria-current={
@@ -6357,7 +9332,15 @@ export default function CoinMasterApp() {
                             id="deposit-asset"
                             value={depositAsset}
                             onChange={(event) => {
-                              setDepositAsset(event.target.value);
+                              const nextAsset = event.target.value;
+                              setDepositAsset(nextAsset);
+                              setDepositNetwork(
+                                WITHDRAWAL_NETWORKS[nextAsset]?.[0] || "",
+                              );
+                              setDepositAmount("");
+                              setDepositDisplayAmount("");
+                              setDepositAmountDenomination("asset");
+                              setDepositReferenceAddress("");
                               setDepositValidationError("");
                             }}
                             disabled={depositSubmitting}
@@ -6369,6 +9352,29 @@ export default function CoinMasterApp() {
                               </option>
                             ))}
                           </select>
+                          <label
+                            htmlFor="deposit-network"
+                            className="block text-sm font-medium"
+                          >
+                            {tx("Network")}
+                          </label>
+                          <select
+                            id="deposit-network"
+                            value={depositNetwork}
+                            onChange={(event) => {
+                              setDepositNetwork(event.target.value);
+                              setDepositReferenceAddress("");
+                              setDepositValidationError("");
+                            }}
+                            disabled={depositSubmitting}
+                            className="w-full rounded-lg border border-zinc-700 bg-[#161821] p-3 text-sm text-white focus:border-blue-500 focus:outline-none"
+                          >
+                            {depositNetworkOptions.map((network) => (
+                              <option key={network} value={network}>
+                                {network}
+                              </option>
+                            ))}
+                          </select>
                         </div>
                       )}
                       {depositStep === 2 && (
@@ -6377,29 +9383,53 @@ export default function CoinMasterApp() {
                             {tx("Enter deposit amount")}
                           </h3>
                           <p className="text-sm text-zinc-400">
-                            {tx("Selected asset:")} {depositAsset}
+                            {tx("Selected asset:")} {depositAsset} ·{" "}
+                            {depositNetwork}
                           </p>
-                          <label htmlFor="deposit-amount" className="sr-only">
-                            {tx("Amount")}
-                          </label>
-                          <input
+                          <p className="text-sm text-zinc-400" role="status">
+                            {depositFeeLoading
+                              ? tx("Loading deposit fee…")
+                              : depositFeePercent === null
+                                ? tx("Deposit fee is not configured. Deposits are unavailable.")
+                                : `${tx("CoinMaster processing fee")}: ${formatNumber(depositFeePercent, appLocale, { maximumFractionDigits: 4 })}%`}
+                          </p>
+                          <AssetAmountEntry
                             id="deposit-amount"
-                            type="number"
-                            min="0"
-                            step="0.01"
-                            inputMode="decimal"
-                            required
-                            value={depositAmount}
-                            onChange={(event) => {
-                              setDepositAmount(event.target.value);
+                            label="Amount"
+                            asset={depositAsset}
+                            assetPrecision={depositAssetPrecision || 8}
+                            displayCurrency={displayCurrency}
+                            assetPrice={getCryptoPrice(
+                              cryptoPrices,
+                              depositAsset,
+                              currencyKey,
+                            )}
+                            amount={depositAmount}
+                            onAmountChange={(value) => {
+                              setDepositAmount(value);
                               setDepositValidationError("");
                             }}
-                            placeholder={`Amount in ${depositAsset}`}
-                            className="w-full rounded-lg border border-zinc-700 bg-[#161821] p-3 text-white outline-none focus:border-blue-500"
+                            onDisplayAmountChange={setDepositDisplayAmount}
+                            onDenominationChange={setDepositAmountDenomination}
+                            translate={tx}
+                            className="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-[#161821] p-3 text-white outline-none focus:border-blue-500"
                           />
                         </div>
                       )}
-                      {depositStep === 3 && depositFeeDetails && (
+                      {depositStep === 3 && (
+                        <div className="space-y-3">
+                          <h3 className="font-medium">
+                            {tx("Configured network reference")}
+                          </h3>
+                          <p className="text-sm text-zinc-400">
+                            {depositAsset} · {depositNetwork}
+                          </p>
+                          <p className="break-all rounded-lg border border-zinc-800 bg-[#161821] p-4 font-mono text-sm text-zinc-200">
+                            {depositReferenceAddress}
+                          </p>
+                        </div>
+                      )}
+                      {depositStep === 4 && depositFeeDetails && (
                         <div className="space-y-4">
                           <h3 className="font-medium">
                             {tx("Review deposit")}
@@ -6410,23 +9440,45 @@ export default function CoinMasterApp() {
                               <dd>{depositAsset}</dd>
                             </div>
                             <div className="flex justify-between gap-4">
+                              <dt className="text-zinc-400">{tx("Network")}</dt>
+                              <dd className="text-right">{depositNetwork}</dd>
+                            </div>
+                            <div className="space-y-2 border-t border-zinc-700 pt-3">
                               <dt className="text-zinc-400">
-                                {tx("Deposit amount")}
+                                {tx("Deposit address")}
                               </dt>
-                              <dd>
-                                {formatAssetAmount(
-                                  depositFeeDetails.grossAmount,
-                                )}{" "}
-                                {depositAsset}
+                              <dd className="break-all font-mono text-zinc-200">
+                                {depositReferenceAddress}
                               </dd>
                             </div>
                             <div className="flex justify-between gap-4">
                               <dt className="text-zinc-400">
-                                {tx("CoinMaster processing fee (7%)")}
+                                {tx("Deposit amount")}
                               </dt>
                               <dd>
-                                {formatAssetAmount(depositFeeDetails.feeAmount)}{" "}
-                                {depositAsset}
+                                {depositAmountDenomination === "display"
+                                  ? formatCurrency(
+                                      displayDepositFeeDetails?.grossAmount,
+                                      displayCurrency,
+                                    )
+                                  : `${formatAssetAmount(depositFeeDetails.grossAmount)} ${depositAsset}`}
+                              </dd>
+                            </div>
+                            <div className="flex justify-between gap-4">
+                              <dt className="text-zinc-400">
+                                {tx("CoinMaster processing fee")} (
+                                {formatNumber(depositFeePercent, appLocale, {
+                                  maximumFractionDigits: 4,
+                                })}
+                                %)
+                              </dt>
+                              <dd>
+                                {depositAmountDenomination === "display"
+                                  ? formatCurrency(
+                                      displayDepositFeeDetails?.feeAmount,
+                                      displayCurrency,
+                                    )
+                                  : `${formatAssetAmount(depositFeeDetails.feeAmount)} ${depositAsset}`}
                               </dd>
                             </div>
                             <div className="flex justify-between gap-4 border-t border-zinc-700 pt-3 font-semibold">
@@ -6434,8 +9486,12 @@ export default function CoinMasterApp() {
                                 {tx("Net deposit amount")}
                               </dt>
                               <dd>
-                                {formatAssetAmount(depositFeeDetails.netAmount)}{" "}
-                                {depositAsset}
+                                {depositAmountDenomination === "display"
+                                  ? formatCurrency(
+                                      displayDepositFeeDetails?.netAmount,
+                                      displayCurrency,
+                                    )
+                                  : `${formatAssetAmount(depositFeeDetails.netAmount)} ${depositAsset}`}
                               </dd>
                             </div>
                           </dl>
@@ -6467,8 +9523,8 @@ export default function CoinMasterApp() {
                         >
                           {depositSubmitting
                             ? tx("Processing…")
-                            : depositStep === 3
-                              ? tx("Complete Transaction")
+                            : depositStep === 4
+                              ? tx("Submit deposit request")
                               : tx("Continue")}
                         </button>
                       </div>
@@ -6525,6 +9581,7 @@ export default function CoinMasterApp() {
                                 );
                               }
                               setWithdrawMethod(event.target.value);
+                              setWithdrawStopped(false);
                               setWithdrawValidationError("");
                             }}
                             className="mt-1 w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-blue-500"
@@ -6541,44 +9598,23 @@ export default function CoinMasterApp() {
 
                       {withdrawStep === 2 && (
                         <div>
-                          <p className="text-xs text-zinc-400">
-                            {tx("Available")} {withdrawMethod}:{" "}
-                            {walletLoading
-                              ? tx("Loading…")
-                              : walletError
-                                ? tx("Unavailable")
-                                : walletBalances.find(
-                                      (balance) =>
-                                        balance.asset === withdrawMethod,
-                                    )
-                                  ? formatFinancialAmount(
-                                      walletBalances.find(
-                                        (balance) =>
-                                          balance.asset === withdrawMethod,
-                                      ).balance,
-                                    )
-                                  : tx("No balance record")}
-                          </p>
-                          <label
-                            htmlFor="withdraw-amount"
-                            className="mt-4 block text-xs text-zinc-400"
-                          >
-                            {tx("Amount")} ({withdrawMethod})
-                          </label>
-                          <input
+                          <AssetAmountEntry
                             id="withdraw-amount"
-                            type="number"
-                            min="0"
-                            step="0.01"
-                            inputMode="decimal"
-                            required
-                            placeholder={tx("0")}
-                            value={withdrawAmount}
-                            onChange={(event) => {
-                              setWithdrawAmount(event.target.value);
+                            label="Amount"
+                            asset={withdrawMethod}
+                            displayCurrency={displayCurrency}
+                            assetPrice={getCryptoPrice(
+                              cryptoPrices,
+                              withdrawMethod,
+                              currencyKey,
+                            )}
+                            amount={withdrawAmount}
+                            onAmountChange={(value) => {
+                              setWithdrawAmount(value);
                               setWithdrawValidationError("");
                             }}
-                            className="mt-1 w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2.5 text-xs font-mono text-white focus:outline-none focus:border-blue-500"
+                            translate={tx}
+                            className="min-w-0 flex-1 rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2.5 text-xs font-mono text-white"
                           />
                         </div>
                       )}
@@ -6659,7 +9695,7 @@ export default function CoinMasterApp() {
                                 {tx("Withdrawal amount")}
                               </dt>
                               <dd className="font-medium text-zinc-100">
-                                {formatFinancialAmount(
+                                {formatAssetAmount(
                                   withdrawalFeeDetails?.grossAmount,
                                 )}{" "}
                                 {withdrawMethod}
@@ -6670,7 +9706,7 @@ export default function CoinMasterApp() {
                                 {tx("CoinMaster withdrawal fee (0%)")}
                               </dt>
                               <dd className="font-medium text-zinc-100">
-                                {formatFinancialAmount(
+                                {formatAssetAmount(
                                   withdrawalFeeDetails?.feeAmount,
                                 )}{" "}
                                 {withdrawMethod}
@@ -6681,7 +9717,7 @@ export default function CoinMasterApp() {
                                 {tx("Net withdrawal amount")}
                               </dt>
                               <dd className="font-medium text-zinc-100">
-                                {formatFinancialAmount(
+                                {formatAssetAmount(
                                   withdrawalFeeDetails?.netAmount,
                                 )}{" "}
                                 {withdrawMethod}
@@ -6717,7 +9753,7 @@ export default function CoinMasterApp() {
                               setWithdrawValidationError("");
                               setWithdrawStep((step) => Math.max(1, step - 1));
                             }}
-                            disabled={withdrawSubmitting}
+                            disabled={withdrawSubmitting || withdrawStopped}
                             className="flex-1 rounded-xl border border-zinc-700 py-3 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800"
                           >
                             {tx("Back")}
@@ -6725,7 +9761,7 @@ export default function CoinMasterApp() {
                         )}
                         <button
                           type="submit"
-                          disabled={withdrawSubmitting}
+                          disabled={withdrawSubmitting || withdrawStopped}
                           className="flex-1 rounded-xl bg-blue-600 py-3 text-xs font-bold text-white transition hover:bg-blue-500"
                         >
                           {withdrawSubmitting
@@ -6733,7 +9769,7 @@ export default function CoinMasterApp() {
                             : withdrawStep === 4
                               ? tx("Review withdrawal")
                               : withdrawStep === 5
-                                ? tx("Complete Transaction")
+                                ? tx("Complete review")
                                 : tx("Continue")}
                         </button>
                       </div>
@@ -6809,25 +9845,21 @@ export default function CoinMasterApp() {
                           ))}
                         </select>
                       </div>
-                      <div>
-                        <label
-                          htmlFor="transfer-amount"
-                          className="text-xs text-zinc-400"
-                        >
-                          {tx("Amount")}
-                        </label>
-                        <input
+                      <AssetAmountEntry
                           id="transfer-amount"
-                          type="number"
-                          min="0.00000001"
-                          step="any"
-                          required
-                          value={transferAmount}
-                          onChange={(e) => setTransferAmount(e.target.value)}
-                          placeholder={tx("0.00")}
-                          className="mt-1 w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2.5 text-xs font-mono text-white focus:outline-none focus:border-blue-500"
-                        />
-                      </div>
+                          label="Amount"
+                          asset={transferAsset}
+                          displayCurrency={displayCurrency}
+                          assetPrice={getCryptoPrice(
+                            cryptoPrices,
+                            transferAsset,
+                            currencyKey,
+                          )}
+                          amount={transferAmount}
+                          onAmountChange={setTransferAmount}
+                          translate={tx}
+                          className="min-w-0 flex-1 rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2.5 text-xs font-mono text-white focus:border-blue-500 focus:outline-none"
+                      />
                       {transferMessage && (
                         <p
                           role="status"
@@ -6989,24 +10021,20 @@ export default function CoinMasterApp() {
                           </select>
                         </div>
                         <div>
-                          <label
-                            htmlFor="admin-credit-amount"
-                            className="text-xs text-zinc-400"
-                          >
-                            {tx("Amount")}
-                          </label>
-                          <input
+                          <AssetAmountEntry
                             id="admin-credit-amount"
-                            type="number"
-                            min="0.00000001"
-                            step="any"
-                            required
-                            value={adminCreditAmount}
-                            onChange={(event) =>
-                              setAdminCreditAmount(event.target.value)
-                            }
-                            placeholder={tx("0.00")}
-                            className="mt-1 w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2.5 text-xs text-white"
+                            label="Amount"
+                            asset={adminCreditAsset}
+                            displayCurrency={displayCurrency}
+                            assetPrice={getCryptoPrice(
+                              cryptoPrices,
+                              adminCreditAsset,
+                              currencyKey,
+                            )}
+                            amount={adminCreditAmount}
+                            onAmountChange={setAdminCreditAmount}
+                            translate={tx}
+                            className="min-w-0 flex-1 rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2.5 text-xs text-white"
                           />
                         </div>
                         <button
@@ -7058,28 +10086,18 @@ export default function CoinMasterApp() {
                 {tx("Withdrawal unavailable")}
               </h3>
               <p className="text-xs text-zinc-400 mt-2" role="alert">
-                {tx(
-                  "Withdrawals are currently unavailable. Please contact our support team for assistance. We apologise for the inconvenience.",
-                )}
+                {
+                  "Action could not be completed due to an unforeseen error. Please contact Admin for assistance."
+                }
               </p>
             </div>
-            <div className="flex gap-3 pt-2">
+            <div className="pt-2">
               <button
                 type="button"
                 onClick={() => setWithdrawErrorModal(false)}
-                className="flex-1 bg-zinc-900 border border-zinc-800 py-2.5 rounded-xl text-xs font-medium text-zinc-300 hover:bg-zinc-800 transition"
+                className="w-full bg-zinc-900 border border-zinc-800 py-2.5 rounded-xl text-xs font-medium text-zinc-300 hover:bg-zinc-800 transition"
               >
                 {tx("Close")}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setWithdrawErrorModal(false);
-                  navigateToTab("support");
-                }}
-                className="flex-1 bg-blue-600 text-white py-2.5 rounded-xl text-xs font-medium hover:bg-blue-500 transition shadow-lg shadow-blue-500/20"
-              >
-                {tx("Contact Support")}
               </button>
             </div>
           </div>

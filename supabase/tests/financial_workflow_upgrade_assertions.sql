@@ -79,13 +79,22 @@ DECLARE
   v_definition text;
 BEGIN
   IF to_regprocedure('public.create_deposit_request(text,text,numeric,uuid)')
-       IS NOT NULL
-     OR has_function_privilege(
+       IS NULL THEN
+    RAISE EXCEPTION 'The internal network-aware deposit RPC is missing';
+  END IF;
+  IF has_function_privilege(
        'anon',
-       'public.create_deposit_request(text,numeric,uuid)',
+       'public.create_deposit_request(text,text,numeric,uuid)',
        'EXECUTE'
      ) THEN
-    RAISE EXCEPTION 'The obsolete four-argument deposit RPC remains callable';
+    RAISE EXCEPTION 'Anonymous users can execute the internal deposit RPC';
+  END IF;
+  IF NOT has_function_privilege(
+       'authenticated',
+       'public.create_deposit_request(text,text,numeric,uuid)',
+       'EXECUTE'
+     ) THEN
+    RAISE EXCEPTION 'Authenticated users cannot execute the internal deposit RPC';
   END IF;
 
   IF to_regprocedure('public.create_deposit_request(text,numeric,uuid)')
@@ -112,6 +121,14 @@ BEGIN
      ) THEN
     RAISE EXCEPTION 'Deposit RPC execute grants are incorrect';
   END IF;
+
+  SELECT pg_get_functiondef(
+    'public.create_deposit_request(text,text,numeric,uuid)'::regprocedure
+  ) INTO v_definition;
+  IF v_definition NOT ILIKE '%SECURITY DEFINER%'
+     OR v_definition NOT ILIKE '%search_path TO ''''%' THEN
+    RAISE EXCEPTION 'The internal deposit RPC has unsafe function settings';
+  END IF;
 END;
 $assert_financial_rpc_overloads$;
 
@@ -131,6 +148,7 @@ BEGIN
       'approve_deposit_request',
       'decline_deposit_request',
       'get_backend_requests',
+      'get_backend_requests_with_details',
       'get_backend_history',
       'get_backend_overview'
     ])
@@ -139,12 +157,50 @@ BEGIN
     AND has_function_privilege('authenticated', function.oid, 'EXECUTE')
     AND NOT has_function_privilege('anon', function.oid, 'EXECUTE');
 
-  IF v_function_count <> 9 THEN
+  IF v_function_count <> 11 THEN
     RAISE EXCEPTION
       'A financial RPC is missing SECURITY DEFINER, an empty search_path, or least-privilege EXECUTE grants';
   END IF;
 END;
 $assert_financial_rpc_security$;
+
+DO $assert_internal_deposit_reference_security$
+DECLARE
+  v_function record;
+BEGIN
+  FOR v_function IN
+    SELECT
+      signature,
+      to_regprocedure(signature) AS function_oid
+    FROM unnest(ARRAY[
+      'public.get_internal_deposit_reference(text,text)',
+      'public.get_backend_requests_with_details(text,text,text,integer,integer)'
+    ]) AS required(signature)
+  LOOP
+    IF v_function.function_oid IS NULL
+       OR NOT has_function_privilege(
+         'authenticated',
+         v_function.function_oid,
+         'EXECUTE'
+       )
+       OR has_function_privilege(
+         'anon',
+         v_function.function_oid,
+         'EXECUTE'
+       )
+       OR NOT COALESCE((
+         SELECT prosecdef
+           AND proconfig @> ARRAY['search_path=""']::text[]
+         FROM pg_proc
+         WHERE oid = v_function.function_oid
+       ), false) THEN
+      RAISE EXCEPTION
+        'Internal deposit reference/admin detail RPC has unsafe grants or settings: %',
+        v_function.signature;
+    END IF;
+  END LOOP;
+END;
+$assert_internal_deposit_reference_security$;
 
 DO $assert_user_transaction_history_privileges$
 BEGIN
