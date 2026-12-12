@@ -607,3 +607,62 @@ export const parsePasswordRecoveryState = (
     return null;
   }
 };
+
+export const calculateSimpleMovingAverage = (values, period) => {
+  if (!Array.isArray(values) || !Number.isInteger(period) || period < 1) {
+    return [];
+  }
+
+  return values.map((value, index) => {
+    if (index + 1 < period) return null;
+    const window = values.slice(index + 1 - period, index + 1).map(Number);
+    if (window.some((item) => !Number.isFinite(item))) return null;
+    return window.reduce((sum, item) => sum + item, 0) / period;
+  });
+};
+
+export const calculateRelativeStrengthIndex = (values, period = 14) => {
+  if (
+    !Array.isArray(values) ||
+    !Number.isInteger(period) ||
+    period < 1 ||
+    values.length <= period
+  ) {
+    return Array.isArray(values) ? values.map(() => null) : [];
+  }
+
+  const prices = values.map(Number);
+  if (prices.some((price) => !Number.isFinite(price))) {
+    return prices.map(() => null);
+  }
+
+  const result = prices.map(() => null);
+  let averageGain = 0;
+  let averageLoss = 0;
+  for (let index = 1; index <= period; index += 1) {
+    const change = prices[index] - prices[index - 1];
+    averageGain += Math.max(change, 0);
+    averageLoss += Math.max(-change, 0);
+  }
+  averageGain /= period;
+  averageLoss /= period;
+
+  const getRsi = () => {
+    if (averageGain === 0 && averageLoss === 0) return 50;
+    if (averageLoss === 0) return 100;
+    const relativeStrength = averageGain / averageLoss;
+    return 100 - 100 / (1 + relativeStrength);
+  };
+  result[period] = getRsi();
+
+  for (let index = period + 1; index < prices.length; index += 1) {
+    const change = prices[index] - prices[index - 1];
+    averageGain =
+      (averageGain * (period - 1) + Math.max(change, 0)) / period;
+    averageLoss =
+      (averageLoss * (period - 1) + Math.max(-change, 0)) / period;
+    result[index] = getRsi();
+  }
+
+  return result;
+};

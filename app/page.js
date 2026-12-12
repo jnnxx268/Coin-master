@@ -14,7 +14,6 @@ import {
   BarChart3,
   LineChart,
   TrendingUp,
-  Pickaxe,
   Star,
   History,
   PieChart,
@@ -53,6 +52,8 @@ import useAccessibleDialog from "./use-accessible-dialog";
 import {
   PLAN_PRICES,
   PLAN_TRADING_CAPITAL,
+  calculateRelativeStrengthIndex,
+  calculateSimpleMovingAverage,
   createPlanSelectionStore,
   buildSignupMetadata,
   buildTransactionCursorFilter,
@@ -96,6 +97,13 @@ const supabase =
         },
       })
     : null;
+
+const decodeBase64Url = (value) => {
+  const padding = "=".repeat((4 - (value.length % 4)) % 4);
+  const base64 = `${value.replaceAll("-", "+").replaceAll("_", "/")}${padding}`;
+  const raw = globalThis.atob(base64);
+  return Uint8Array.from(raw, (character) => character.charCodeAt(0));
+};
 
 const DISPLAY_CURRENCY_STORAGE_KEY = "coinmaster.display-currency";
 const WATCHLIST_STORAGE_KEY = "coinmaster.watchlist-alerts";
@@ -212,25 +220,31 @@ const APP_SECTION_IDS = [
   "dashboard",
   "wallet",
   "markets",
-  "trade",
-  "bot",
-  "transaction-history",
-  "investments",
-  "mining",
+  "trade-estimator",
+  "converter",
+  "bot-trading",
+  "market-alerts",
   "watchlist",
+  "transactions",
   "portfolio",
   "settings",
   "support",
   "backend",
 ];
+const LEGACY_APP_SECTION_IDS = {
+  trade: "trade-estimator",
+  bot: "bot-trading",
+  "transaction-history": "transactions",
+};
 const PRICE_REFRESH_INTERVAL_MS = 60_000;
-const COINGECKO_PRICE_URL = "https://api.coingecko.com/api/v3/simple/price";
-const COINGECKO_CURRENCIES_URL =
-  "https://api.coingecko.com/api/v3/simple/supported_vs_currencies";
-const COINGECKO_MARKETS_URL = "https://api.coingecko.com/api/v3/coins/markets";
-const COINGECKO_GLOBAL_URL = "https://api.coingecko.com/api/v3/global";
-const COINGECKO_MARKET_CHART_URL =
-  "https://api.coingecko.com/api/v3/coins";
+const MARKET_CHART_TIMEFRAMES = Object.freeze([
+  { value: "1H", lookbackMs: 60 * 60_000, days: "1" },
+  { value: "4H", lookbackMs: 4 * 60 * 60_000, days: "1" },
+  { value: "1D", lookbackMs: 24 * 60 * 60_000, days: "1" },
+  { value: "1W", lookbackMs: 7 * 24 * 60 * 60_000, days: "7" },
+  { value: "1M", lookbackMs: 30 * 24 * 60 * 60_000, days: "30" },
+]);
+const MARKET_DATA_API_URL = "/api/markets";
 const BOT_CONFIG_DEFAULTS = Object.freeze({
   fast_ema_period: "9",
   slow_ema_period: "21",
@@ -249,6 +263,23 @@ const PRICED_CRYPTO_ASSETS = [
   { id: "binancecoin", symbol: "BNB", name: "BNB" },
   { id: "solana", symbol: "SOL", name: "Solana" },
 ];
+const CONVERTER_ASSETS = [
+  ...PRICED_CRYPTO_ASSETS,
+  { id: "pry", symbol: "PRY", name: "CoinMaster PRY" },
+];
+const WATCHLIST_ASSETS = [
+  ...PRICED_CRYPTO_ASSETS,
+  { id: "pry", symbol: "PRY", name: "CoinMaster PRY" },
+];
+const DEFAULT_PRY_CONFIG = {
+  current_price: "1",
+  price_mode: "Auto",
+  lower_limit: "0.5",
+  upper_limit: "2",
+  movement_speed: "0.1",
+  volatility: "1",
+  paused: false,
+};
 
 const renderTransactionStatusBadge = (
   status,
@@ -270,7 +301,34 @@ const getCryptoPrice = (prices, assetSymbol, currency) => {
     (pricedAsset) => pricedAsset.symbol === assetSymbol,
   );
 
-  return asset ? prices[asset.id]?.[currency]?.price : undefined;
+  return asset
+    ? prices[asset.id]?.[currency]?.price
+    : assetSymbol === "PRY"
+      ? prices.pry?.[currency]?.price
+      : undefined;
+};
+
+const isConverterQuoteExpired = (quote) =>
+  !quote?.expiresAt || Date.parse(quote.expiresAt) <= Date.now();
+
+const downloadCsv = (filename, headers, rows) => {
+  const escapeCell = (value) => {
+    let text = value === null || value === undefined ? "" : String(value);
+    if (/^[\t\r=+\-@]/.test(text)) text = `'${text}`;
+    return `"${text.replaceAll('"', '""')}"`;
+  };
+  const contents = [headers, ...rows]
+    .map((row) => row.map(escapeCell).join(","))
+    .join("\r\n");
+  const blob = new Blob([`\uFEFF${contents}`], {
+    type: "text/csv;charset=utf-8",
+  });
+  const url = globalThis.URL.createObjectURL(blob);
+  const link = globalThis.document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  globalThis.setTimeout(() => globalThis.URL.revokeObjectURL(url), 0);
 };
 
 const requireSupabaseClient = () => {
@@ -314,13 +372,13 @@ const parseWatchlistPreferences = (preferences) => {
     !Array.isArray(preferences.alerts) ||
     preferences.watchlist.some(
       (symbol) =>
-        !PRICED_CRYPTO_ASSETS.some((asset) => asset.symbol === symbol),
+        !WATCHLIST_ASSETS.some((asset) => asset.symbol === symbol),
     ) ||
     preferences.alerts.some(
       (alert) =>
         !alert ||
         typeof alert.id !== "string" ||
-        !PRICED_CRYPTO_ASSETS.some((asset) => asset.symbol === alert.symbol) ||
+        !WATCHLIST_ASSETS.some((asset) => asset.symbol === alert.symbol) ||
         !["above", "below"].includes(alert.condition) ||
         !DISPLAY_CURRENCIES.includes(alert.currency) ||
         typeof alert.threshold !== "number" ||
@@ -333,6 +391,10 @@ const parseWatchlistPreferences = (preferences) => {
           alert.triggeredPrice === null ||
           (typeof alert.triggeredPrice === "number" &&
             Number.isFinite(alert.triggeredPrice))
+        ) ||
+        !(
+          alert.pushEnabled === undefined ||
+          typeof alert.pushEnabled === "boolean"
         ),
     )
   ) {
@@ -341,7 +403,10 @@ const parseWatchlistPreferences = (preferences) => {
 
   return {
     watchlist: [...new Set(preferences.watchlist)],
-    alerts: preferences.alerts,
+    alerts: preferences.alerts.map((alert) => ({
+      ...alert,
+      pushEnabled: alert.pushEnabled === true,
+    })),
   };
 };
 
@@ -441,7 +506,7 @@ const loadTransactionPage = async (
   let query = requireSupabaseClient()
     .from("transactions")
     .select(
-      "id, user_id, type, amount, currency, status, created_at, gross_amount, fee_amount, net_amount, request_kind, request_id",
+      "id, user_id, type, amount, currency, status, created_at, gross_amount, fee_amount, net_amount, request_kind, request_id, from_asset, from_amount, quote_updated_at",
     )
     .eq("user_id", userId)
     .order("created_at", { ascending: false })
@@ -723,7 +788,7 @@ const AssetAmountEntry = ({
   );
 };
 
-export default function CoinMasterApp() {
+export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
   // Onboarding & Auth Flow States
   // Steps: 'landing' -> 'country-lang' -> 'auth' -> 'app'
   const [onboardingStage, setOnboardingStage] = useState("landing");
@@ -799,6 +864,17 @@ export default function CoinMasterApp() {
   const [notifications, setNotifications] = useState([]);
   const [transactionsLoading, setTransactionsLoading] = useState(false);
   const [transactionsLoadingMore, setTransactionsLoadingMore] = useState(false);
+  const [csvExportError, setCsvExportError] = useState("");
+  const [portfolioData, setPortfolioData] = useState(null);
+  const [portfolioLoading, setPortfolioLoading] = useState(false);
+  const [portfolioError, setPortfolioError] = useState("");
+  const [portfolioRefreshKey, setPortfolioRefreshKey] = useState(0);
+  const [portfolioStale, setPortfolioStale] = useState(false);
+  const [portfolioUpdatedAt, setPortfolioUpdatedAt] = useState(null);
+  const [portfolioBasisDrafts, setPortfolioBasisDrafts] = useState({});
+  const [portfolioBasisSavingAsset, setPortfolioBasisSavingAsset] =
+    useState(null);
+  const [portfolioBasisMessage, setPortfolioBasisMessage] = useState("");
   const [transactionsHaveMore, setTransactionsHaveMore] = useState(false);
   const [transactionCursor, setTransactionCursor] = useState(null);
   const [notificationsLoading, setNotificationsLoading] = useState(false);
@@ -833,13 +909,23 @@ export default function CoinMasterApp() {
   const [priceLoading, setPriceLoading] = useState(false);
   const [priceError, setPriceError] = useState("");
   const [pricesUpdatedAt, setPricesUpdatedAt] = useState(null);
+  const [pricesStale, setPricesStale] = useState(false);
+  const cryptoPricesRef = useRef({});
   const [displayCurrency, setDisplayCurrency] = useState("USD");
   const [priceRefreshKey, setPriceRefreshKey] = useState(0);
   const [marketCoins, setMarketCoins] = useState([]);
   const [marketGlobal, setMarketGlobal] = useState(null);
   const [marketLoading, setMarketLoading] = useState(false);
   const [marketError, setMarketError] = useState("");
+  const [marketUpdatedAt, setMarketUpdatedAt] = useState(null);
+  const [marketStale, setMarketStale] = useState(false);
   const [marketRefreshKey, setMarketRefreshKey] = useState(0);
+  const [marketNews, setMarketNews] = useState([]);
+  const [marketNewsLoading, setMarketNewsLoading] = useState(false);
+  const [marketNewsError, setMarketNewsError] = useState("");
+  const [marketNewsUpdatedAt, setMarketNewsUpdatedAt] = useState(null);
+  const [marketNewsStale, setMarketNewsStale] = useState(false);
+  const [marketNewsRefreshKey, setMarketNewsRefreshKey] = useState(0);
   const [marketSearch, setMarketSearch] = useState("");
   const [marketFilter, setMarketFilter] = useState("all");
   const [marketSort, setMarketSort] = useState("market_cap_desc");
@@ -847,6 +933,13 @@ export default function CoinMasterApp() {
   const [marketChart, setMarketChart] = useState([]);
   const [marketChartLoading, setMarketChartLoading] = useState(false);
   const [marketChartError, setMarketChartError] = useState("");
+  const [marketChartUpdatedAt, setMarketChartUpdatedAt] = useState(null);
+  const [marketChartStale, setMarketChartStale] = useState(false);
+  const [marketChartTimeframe, setMarketChartTimeframe] = useState("1D");
+  const [pryPublicConfig, setPryPublicConfig] = useState(null);
+  const [pryPriceHistory, setPryPriceHistory] = useState([]);
+  const [pryPublicError, setPryPublicError] = useState("");
+  const [pryRefreshKey, setPryRefreshKey] = useState(0);
   const [accountProfile, setAccountProfile] = useState(null);
   const [accountProfileLoading, setAccountProfileLoading] = useState(false);
   const [accountProfileSaving, setAccountProfileSaving] = useState(false);
@@ -896,6 +989,12 @@ export default function CoinMasterApp() {
   const [alertAssetSymbol, setAlertAssetSymbol] = useState("BTC");
   const [alertCondition, setAlertCondition] = useState("above");
   const [alertThreshold, setAlertThreshold] = useState("");
+  const [alertSendPush, setAlertSendPush] = useState(false);
+  const [pushSubscriptionCount, setPushSubscriptionCount] = useState(0);
+  const [pushThisDeviceEnabled, setPushThisDeviceEnabled] = useState(false);
+  const [pushSubscriptionLoading, setPushSubscriptionLoading] = useState(false);
+  const [pushSubscriptionSaving, setPushSubscriptionSaving] = useState(false);
+  const [pushSubscriptionError, setPushSubscriptionError] = useState("");
   const [watchlistError, setWatchlistError] = useState("");
   const [watchlistUsingBrowserFallback, setWatchlistUsingBrowserFallback] =
     useState(false);
@@ -940,6 +1039,18 @@ export default function CoinMasterApp() {
     name: "Ethereum",
   });
   const [tradeAmount, setTradeAmount] = useState("");
+  const [converterFromAsset, setConverterFromAsset] = useState("BTC");
+  const [converterToAsset, setConverterToAsset] = useState("ETH");
+  const [converterAmount, setConverterAmount] = useState("");
+  const [converterQuote, setConverterQuote] = useState(null);
+  const [converterQuoteLoading, setConverterQuoteLoading] = useState(false);
+  const [converterQuoteError, setConverterQuoteError] = useState("");
+  const [converterQuoteRefreshKey, setConverterQuoteRefreshKey] = useState(0);
+  const [converterConfirmationOpen, setConverterConfirmationOpen] =
+    useState(false);
+  const [converterSubmitting, setConverterSubmitting] = useState(false);
+  const [converterMessage, setConverterMessage] = useState("");
+  const converterRequestIdRef = useRef(null);
   const [hideChart, setHideChart] = useState(false);
 
   // Deposits are credited by internal admins after request review.
@@ -979,6 +1090,11 @@ export default function CoinMasterApp() {
   const [backendActionMessage, setBackendActionMessage] = useState("");
   const [backendDeclineId, setBackendDeclineId] = useState(null);
   const [backendDeclineReason, setBackendDeclineReason] = useState("");
+  const [pryConfig, setPryConfig] = useState(DEFAULT_PRY_CONFIG);
+  const [pryConfigLoading, setPryConfigLoading] = useState(false);
+  const [pryConfigSaving, setPryConfigSaving] = useState(false);
+  const [pryConfigError, setPryConfigError] = useState("");
+  const [pryConfigMessage, setPryConfigMessage] = useState("");
   const [adminDepositFeeDraft, setAdminDepositFeeDraft] = useState("");
   const [adminDepositFeeSaving, setAdminDepositFeeSaving] = useState(false);
   const backendRequestVersionRef = useRef(0);
@@ -990,6 +1106,10 @@ export default function CoinMasterApp() {
   );
   const isAdmin =
     user?.app_metadata?.admin === true || user?.app_metadata?.admin === "true";
+
+  useEffect(() => {
+    cryptoPricesRef.current = cryptoPrices;
+  }, [cryptoPrices]);
 
   const updateLandingPreference = async (key, value) => {
     const nextCountry =
@@ -1240,16 +1360,20 @@ export default function CoinMasterApp() {
 
     const loadSupportedCurrencies = async () => {
       try {
-        const response = await fetch(COINGECKO_CURRENCIES_URL, {
-          cache: "force-cache",
-          signal: controller.signal,
-        });
+        const response = await fetch(
+          `${MARKET_DATA_API_URL}?type=currencies`,
+          {
+            cache: "no-store",
+            signal: controller.signal,
+          },
+        );
         if (!response.ok) {
           throw new Error(
             `Supported currency request failed (${response.status}).`,
           );
         }
-        const responseData = await response.json();
+        const result = await response.json();
+        const responseData = result?.data;
         if (!Array.isArray(responseData)) {
           throw new Error("Supported currency response was invalid.");
         }
@@ -1301,16 +1425,16 @@ export default function CoinMasterApp() {
       setPriceError("");
 
       const params = new URLSearchParams({
+        type: "prices",
         ids: PRICED_CRYPTO_ASSETS.map((asset) => asset.id).join(","),
         vs_currencies: priceCurrencyCodes
           .map((currency) => currency.toLowerCase())
           .join(","),
-        include_24hr_change: "true",
       });
 
       try {
         const response = await fetch(
-          `${COINGECKO_PRICE_URL}?${params.toString()}`,
+          `${MARKET_DATA_API_URL}?${params.toString()}`,
           { cache: "no-store", signal: controller.signal },
         );
 
@@ -1318,7 +1442,11 @@ export default function CoinMasterApp() {
           throw new Error(`Public price request failed (${response.status}).`);
         }
 
-        const responseData = await response.json();
+        const result = await response.json();
+        const responseData = result?.data;
+        if (!responseData || typeof responseData !== "object") {
+          throw new Error(result?.error || "Public price response was invalid.");
+        }
         const nextPrices = {};
 
         for (const asset of PRICED_CRYPTO_ASSETS) {
@@ -1357,90 +1485,17 @@ export default function CoinMasterApp() {
         }
 
         if (active && currentUserIdRef.current === user.id) {
-          setCryptoPrices(nextPrices);
-          setPricesUpdatedAt(new Date());
-          setPriceError("");
-          const checkedAt = new Date().toISOString();
-          if (
-            watchlistOwnerRef.current === user.id &&
-            !watchlistSavingRef.current &&
-            !pendingWatchlistSaveRef.current
-          ) {
-            let alertsChanged = false;
-            const nextAlerts = priceAlertsRef.current.map((alert) => {
-              if (alert.triggeredAt) return alert;
-
-              const price = getCryptoPrice(
-                nextPrices,
-                alert.symbol,
-                alert.currency,
-              );
-              const triggered =
-                Number.isFinite(price) &&
-                ((alert.condition === "above" && price >= alert.threshold) ||
-                  (alert.condition === "below" && price <= alert.threshold));
-
-              if (!triggered) return alert;
-
-              alertsChanged = true;
-              return {
-                ...alert,
-                triggeredAt: checkedAt,
-                triggeredPrice: price,
-              };
-            });
-
-            if (alertsChanged) {
-              watchlistSavingRef.current = true;
-              watchlistSavingOwnerRef.current = user.id;
-              setWatchlistSaving(true);
-              try {
-                await saveWatchlistPreferencesToSupabase(user.id, {
-                  watchlist: watchlistSymbolsRef.current,
-                  alerts: nextAlerts,
-                });
-                if (
-                  active &&
-                  currentUserIdRef.current === user.id &&
-                  watchlistOwnerRef.current === user.id
-                ) {
-                  priceAlertsRef.current = nextAlerts;
-                  setPriceAlerts(nextAlerts);
-                  setWatchlistError("");
-                }
-              } catch (err) {
-                if (active && currentUserIdRef.current === user.id) {
-                  console.error("Triggered price alert save error:", err);
-                  setWatchlistError(
-                    "A triggered alert could not be saved. Retry saving to keep this status across devices.",
-                  );
-                  pendingWatchlistSaveRef.current = {
-                    userId: user.id,
-                    watchlist: watchlistSymbolsRef.current,
-                    alerts: nextAlerts,
-                  };
-                  setWatchlistSavePending(true);
-                }
-              } finally {
-                if (watchlistSavingOwnerRef.current === user.id) {
-                  watchlistSavingRef.current = false;
-                  watchlistSavingOwnerRef.current = null;
-                }
-                if (
-                  active &&
-                  currentUserIdRef.current === user.id &&
-                  !watchlistSavingRef.current
-                ) {
-                  setWatchlistSaving(false);
-                }
-              }
-            }
-          }
+          setCryptoPrices((current) => ({ ...current, ...nextPrices }));
+          const updatedAt = result.providerUpdatedAt || result.updatedAt;
+          setPricesUpdatedAt(updatedAt ? new Date(updatedAt) : null);
+          setPricesStale(result.stale === true);
+          setPriceError(result.error || "");
         }
       } catch (err) {
         if (!active || err?.name === "AbortError") return;
 
         console.error("Public crypto price fetch error:", err);
+        setPricesStale(true);
         setPriceError(
           err?.message || "Public crypto prices could not be loaded.",
         );
@@ -1477,18 +1532,13 @@ export default function CoinMasterApp() {
 
       try {
         const [marketResponse, globalResponse] = await Promise.all([
-          fetch(
-            `${COINGECKO_MARKETS_URL}?${new URLSearchParams({
-              vs_currency: currency,
-              order: "market_cap_desc",
-              per_page: "100",
-              page: "1",
-              sparkline: "true",
-              price_change_percentage: "24h,7d",
-            }).toString()}`,
+          fetch(`${MARKET_DATA_API_URL}?${new URLSearchParams({
+            type: "markets",
+            currency,
+          })}`,
             { cache: "no-store", signal: controller.signal },
           ),
-          fetch(COINGECKO_GLOBAL_URL, {
+          fetch(`${MARKET_DATA_API_URL}?type=global`, {
             cache: "no-store",
             signal: controller.signal,
           }),
@@ -1498,20 +1548,43 @@ export default function CoinMasterApp() {
           throw new Error("Public crypto market data could not be loaded.");
         }
 
-        const [markets, globalData] = await Promise.all([
+        const [marketsResult, globalResult] = await Promise.all([
           marketResponse.json(),
           globalResponse.json(),
         ]);
+        if (
+          !Array.isArray(marketsResult?.data) ||
+          !globalResult?.data ||
+          typeof globalResult.data !== "object"
+        ) {
+          throw new Error(
+            marketsResult?.error ||
+              globalResult?.error ||
+              "Public market response was invalid.",
+          );
+        }
         if (!active || currentUserIdRef.current !== userId) return;
 
-        if (!Array.isArray(markets)) {
-          throw new Error("The public market response was invalid.");
-        }
-        setMarketCoins(markets);
-        setMarketGlobal(globalData?.data || null);
+        const updateTimes = [
+          marketsResult.providerUpdatedAt || marketsResult.updatedAt,
+          globalResult.providerUpdatedAt || globalResult.updatedAt,
+        ]
+          .filter(Boolean)
+          .map((value) => new Date(value).getTime())
+          .filter(Number.isFinite);
+        setMarketCoins(marketsResult.data);
+        setMarketGlobal(globalResult.data.data || null);
+        setMarketUpdatedAt(
+          updateTimes.length ? new Date(Math.min(...updateTimes)) : null,
+        );
+        setMarketStale(
+          marketsResult.stale === true || globalResult.stale === true,
+        );
+        setMarketError(marketsResult.error || globalResult.error || "");
       } catch (error) {
         if (!active || error?.name === "AbortError") return;
         console.error("Crypto market overview fetch error:", error);
+        setMarketStale(true);
         setMarketError(
           error?.message || "Public crypto market data could not be loaded.",
         );
@@ -1530,6 +1603,274 @@ export default function CoinMasterApp() {
   }, [displayCurrency, marketRefreshKey, user?.id]);
 
   useEffect(() => {
+    if (!user?.id || activeTab !== "markets") return undefined;
+    const controller = new AbortController();
+    let active = true;
+
+    const fetchMarketNews = async () => {
+      setMarketNewsLoading(true);
+      setMarketNewsError("");
+      try {
+        const response = await fetch("/api/market-news", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        const result = await response.json();
+        if (!response.ok || !Array.isArray(result?.data)) {
+          throw new Error(
+            result?.error || "Cryptocurrency news could not be loaded.",
+          );
+        }
+        if (!active || currentUserIdRef.current !== user.id) return;
+        setMarketNews(result.data);
+        setMarketNewsUpdatedAt(
+          result.updatedAt ? new Date(result.updatedAt) : null,
+        );
+        setMarketNewsStale(result.stale === true);
+        setMarketNewsError(
+          result.failedSources?.length
+            ? `Some news sources are unavailable: ${result.failedSources.join(", ")}.`
+            : "",
+        );
+      } catch (error) {
+        if (!active || error?.name === "AbortError") return;
+        console.error("Market news fetch error:", error);
+        setMarketNewsStale(true);
+        setMarketNewsError(
+          error?.message || "Cryptocurrency news could not be loaded.",
+        );
+      } finally {
+        if (active) setMarketNewsLoading(false);
+      }
+    };
+
+    void fetchMarketNews();
+    const interval = globalThis.setInterval(fetchMarketNews, 5 * 60_000);
+    return () => {
+      active = false;
+      controller.abort();
+      globalThis.clearInterval(interval);
+    };
+  }, [activeTab, marketNewsRefreshKey, user?.id]);
+
+  useEffect(() => {
+    if (!user?.id || activeTab !== "portfolio") return undefined;
+    const controller = new AbortController();
+    let active = true;
+
+    const loadPortfolioAccounting = async () => {
+      setPortfolioLoading(true);
+      setPortfolioError("");
+      try {
+        const {
+          data: { session },
+          error: sessionError,
+        } = await requireSupabaseClient().auth.getSession();
+        if (sessionError) throw sessionError;
+        if (!session?.access_token) {
+          throw new Error("Sign in to load portfolio accounting.");
+        }
+        const response = await fetch("/api/portfolio", {
+          cache: "no-store",
+          headers: { Authorization: `Bearer ${session.access_token}` },
+          signal: controller.signal,
+        });
+        const result = await response.json();
+        if (!response.ok || !result?.data) {
+          throw new Error(
+            result?.error || "Portfolio accounting could not be loaded.",
+          );
+        }
+        if (!active || currentUserIdRef.current !== user.id) return;
+        setPortfolioData(result.data);
+        setPortfolioStale(result.stale === true);
+        setPortfolioUpdatedAt(
+          result.providerUpdatedAt ? new Date(result.providerUpdatedAt) : null,
+        );
+        setPortfolioError("");
+      } catch (error) {
+        if (!active || error?.name === "AbortError") return;
+        console.error("Portfolio accounting load error:", error);
+        setPortfolioStale(true);
+        setPortfolioError(
+          error?.message || "Portfolio accounting could not be loaded.",
+        );
+      } finally {
+        if (active) setPortfolioLoading(false);
+      }
+    };
+
+    void loadPortfolioAccounting();
+    const interval = globalThis.setInterval(
+      loadPortfolioAccounting,
+      60 * 60_000,
+    );
+    return () => {
+      active = false;
+      controller.abort();
+      globalThis.clearInterval(interval);
+    };
+  }, [activeTab, portfolioRefreshKey, user?.id]);
+
+  useEffect(() => {
+    if (!user?.id) return undefined;
+
+    let active = true;
+    const loadSubscriptions = async () => {
+      try {
+        const { data, error } = await requireSupabaseClient()
+          .from("market_alert_push_subscriptions")
+          .select("id, endpoint")
+          .eq("user_id", user.id);
+        if (error) throw error;
+        const registration = await navigator.serviceWorker?.getRegistration("/");
+        const subscription = await registration?.pushManager.getSubscription();
+        if (active && currentUserIdRef.current === user.id) {
+          setPushSubscriptionCount(data?.length || 0);
+          setPushThisDeviceEnabled(
+            Boolean(subscription && data?.some(
+              (item) => item.endpoint === subscription.endpoint,
+            )),
+          );
+          setPushSubscriptionError("");
+        }
+      } catch (error) {
+        if (!active || currentUserIdRef.current !== user.id) return;
+        console.error("Push subscription load error:", error);
+        setPushSubscriptionError(
+          "Push alert settings are unavailable until the background-alert migration is applied.",
+        );
+      } finally {
+        if (active) setPushSubscriptionLoading(false);
+      }
+    };
+
+    void loadSubscriptions();
+    return () => {
+      active = false;
+    };
+  }, [user?.id]);
+
+  useEffect(() => {
+    const userId = user?.id;
+    if (!userId) return undefined;
+    let active = true;
+
+    Promise.resolve()
+      .then(() =>
+        Promise.all([
+          requireSupabaseClient()
+            .from("pry_config")
+            .select(
+              "current_price, price_mode, lower_limit, upper_limit, paused, updated_at",
+            )
+            .eq("asset", "PRY")
+            .maybeSingle(),
+          requireSupabaseClient()
+            .from("pry_price_history")
+            .select("price, created_at")
+            .order("created_at", { ascending: false })
+            .limit(600),
+        ]),
+      )
+      .then(([configResult, historyResult]) => {
+        if (!active || currentUserIdRef.current !== userId) return;
+        if (configResult.error) throw configResult.error;
+        if (historyResult.error) throw historyResult.error;
+        if (!configResult.data) {
+          throw new Error("PRY market data is not configured.");
+        }
+
+        const history = (historyResult.data || [])
+          .slice()
+          .sort(
+            (left, right) =>
+              new Date(left.created_at).getTime() -
+              new Date(right.created_at).getTime(),
+          );
+        const currentPrice = Number(configResult.data.current_price);
+        const oneDayAgo = Date.now() - 24 * 60 * 60 * 1000;
+        const oldestDailyPrice = history.find(
+          (entry) => new Date(entry.created_at).getTime() >= oneDayAgo,
+        );
+        const dailyChange = oldestDailyPrice
+          ? ((currentPrice - Number(oldestDailyPrice.price)) /
+              Number(oldestDailyPrice.price)) *
+            100
+          : null;
+        setPryPublicConfig(configResult.data);
+        setPryPriceHistory(history);
+        setPryPublicError("");
+        setCryptoPrices((current) => ({
+          ...current,
+          pry: {
+            USD: {
+              price: currentPrice,
+              change: Number.isFinite(dailyChange) ? dailyChange : null,
+            },
+          },
+        }));
+      })
+      .catch((error) => {
+        if (!active || currentUserIdRef.current !== userId) return;
+        console.error("PRY market data load error:", error);
+        setPryPublicError(
+          error?.message || "PRY market data could not be loaded.",
+        );
+      });
+
+    const interval = globalThis.setInterval(
+      () => setPryRefreshKey((key) => key + 1),
+      PRICE_REFRESH_INTERVAL_MS,
+    );
+    return () => {
+      active = false;
+      globalThis.clearInterval(interval);
+    };
+  }, [marketRefreshKey, pryRefreshKey, user?.id]);
+
+  useEffect(() => {
+    if (!initialMarketCoinId || !user?.id) return undefined;
+    let active = true;
+    const timeout = globalThis.setTimeout(() => {
+      if (!active) return;
+      const coin = [...marketCoins].find(
+        (item) => item.id === initialMarketCoinId,
+      ) || (
+        initialMarketCoinId === "pry" && pryPublicConfig
+          ? {
+              id: "pry",
+              symbol: "pry",
+              name: "CoinMaster PRY",
+              current_price: Number(pryPublicConfig.current_price),
+              market_cap: null,
+              market_cap_rank: null,
+              total_volume: null,
+              price_change_percentage_24h:
+                cryptoPricesRef.current.pry?.USD?.change ?? null,
+            }
+          : null
+      );
+      if (!coin || selectedMarketCoin?.id === coin.id) return;
+      setActiveTab("markets");
+      setSelectedMarketCoin(coin);
+      setMarketChartLoading(true);
+      setMarketChartError("");
+    }, 0);
+
+    return () => {
+      active = false;
+      globalThis.clearTimeout(timeout);
+    };
+  }, [
+    initialMarketCoinId,
+    marketCoins,
+    pryPublicConfig,
+    selectedMarketCoin?.id,
+    user?.id,
+  ]);
+
+  useEffect(() => {
     const coinId = selectedMarketCoin?.id;
     const userId = user?.id;
     if (!coinId || !userId) return undefined;
@@ -1539,29 +1880,85 @@ export default function CoinMasterApp() {
 
     const fetchChart = async () => {
       try {
+        if (coinId === "pry") {
+          const timeframe = MARKET_CHART_TIMEFRAMES.find(
+            (item) => item.value === marketChartTimeframe,
+          ) || MARKET_CHART_TIMEFRAMES[2];
+          const endAt = Date.now();
+          const prices = pryPriceHistory
+            .filter(
+              (entry) =>
+                new Date(entry.created_at).getTime() >=
+                endAt - timeframe.lookbackMs,
+            )
+            .map((entry) => [
+              new Date(entry.created_at).getTime(),
+              Number(entry.price),
+            ])
+            .filter(
+              ([timestamp, price]) =>
+                Number.isFinite(timestamp) &&
+                Number.isFinite(price) &&
+                price > 0,
+            );
+          if (active && currentUserIdRef.current === userId) {
+            setMarketChart(prices);
+            setMarketChartUpdatedAt(
+              pryPublicConfig?.updated_at
+                ? new Date(pryPublicConfig.updated_at)
+                : null,
+            );
+            setMarketChartStale(
+              Boolean(
+                pryPublicConfig &&
+                  !pryPublicConfig.paused &&
+                  pryPublicConfig.price_mode !== "Still" &&
+                  Date.now() -
+                    new Date(pryPublicConfig.updated_at).getTime() >
+                    5 * 60_000,
+              ),
+            );
+          }
+          return;
+        }
+
         const response = await fetch(
-          `${COINGECKO_MARKET_CHART_URL}/${encodeURIComponent(
-            coinId,
-          )}/market_chart?${new URLSearchParams({
-            vs_currency: displayCurrency.toLowerCase(),
-            days: "7",
-          }).toString()}`,
+          `${MARKET_DATA_API_URL}?${new URLSearchParams({
+            type: "chart",
+            coin: coinId,
+            currency: displayCurrency.toLowerCase(),
+            days:
+              MARKET_CHART_TIMEFRAMES.find(
+                (item) => item.value === marketChartTimeframe,
+              )?.days || "1",
+          })}`,
           { cache: "no-store", signal: controller.signal },
         );
-        if (!response.ok) {
-          throw new Error("Coin price history could not be loaded.");
+        const result = await response.json();
+        if (!response.ok || !Array.isArray(result?.data?.prices)) {
+          throw new Error(
+            result?.error || "Coin price history could not be loaded.",
+          );
         }
-        const data = await response.json();
         if (
           active &&
           currentUserIdRef.current === userId &&
-          Array.isArray(data?.prices)
+          Array.isArray(result.data.prices)
         ) {
-          setMarketChart(data.prices);
+          setMarketChart(result.data.prices);
+          setMarketChartUpdatedAt(
+            result.providerUpdatedAt
+              ? new Date(result.providerUpdatedAt)
+              : result.updatedAt
+                ? new Date(result.updatedAt)
+                : null,
+          );
+          setMarketChartStale(result.stale === true);
         }
       } catch (error) {
         if (!active || error?.name === "AbortError") return;
         console.error("Coin chart fetch error:", error);
+        setMarketChartStale(true);
         setMarketChartError(
           error?.message || "Coin price history could not be loaded.",
         );
@@ -1575,7 +1972,89 @@ export default function CoinMasterApp() {
       active = false;
       controller.abort();
     };
-  }, [selectedMarketCoin?.id, displayCurrency, user?.id]);
+  }, [
+    selectedMarketCoin?.id,
+    displayCurrency,
+    marketChartTimeframe,
+    pryPriceHistory,
+    pryPublicConfig,
+    user?.id,
+  ]);
+
+  useEffect(() => {
+    let active = true;
+    const controller = new AbortController();
+    const parsedAmount = Number(converterAmount);
+    const invalidRequest =
+      !user?.id ||
+      !Number.isFinite(parsedAmount) ||
+      parsedAmount <= 0 ||
+      converterFromAsset === converterToAsset;
+
+    const timeout = globalThis.setTimeout(async () => {
+      if (!active) return;
+      if (invalidRequest) {
+        setConverterQuote(null);
+        setConverterQuoteError("");
+        setConverterConfirmationOpen(false);
+        setConverterQuoteLoading(false);
+        return;
+      }
+
+      setConverterQuote(null);
+      setConverterQuoteError("");
+      setConverterConfirmationOpen(false);
+      setConverterQuoteLoading(true);
+      try {
+        const {
+          data: { session },
+          error: sessionError,
+        } = await requireSupabaseClient().auth.getSession();
+        if (sessionError) throw sessionError;
+        if (!session?.access_token) {
+          throw new Error("Sign in to get a live conversion quote.");
+        }
+
+        const params = new URLSearchParams({
+          from: converterFromAsset,
+          to: converterToAsset,
+          amount: String(parsedAmount),
+        });
+        const response = await fetch(`/api/converter?${params}`, {
+          cache: "no-store",
+          headers: { Authorization: `Bearer ${session.access_token}` },
+          signal: controller.signal,
+        });
+        const result = await response.json();
+        if (!response.ok) {
+          throw new Error(result?.error || "A live conversion quote is unavailable.");
+        }
+        if (active && currentUserIdRef.current === user.id) {
+          setConverterQuote(result);
+        }
+      } catch (error) {
+        if (!active || error?.name === "AbortError") return;
+        console.error("Converter quote error:", error);
+        setConverterQuoteError(
+          error?.message || "A live conversion quote is unavailable.",
+        );
+      } finally {
+        if (active) setConverterQuoteLoading(false);
+      }
+    }, invalidRequest ? 0 : 250);
+
+    return () => {
+      active = false;
+      globalThis.clearTimeout(timeout);
+      controller.abort();
+    };
+  }, [
+    converterAmount,
+    converterFromAsset,
+    converterQuoteRefreshKey,
+    converterToAsset,
+    user?.id,
+  ]);
 
   useEffect(() => {
     const userId = user?.id;
@@ -1647,6 +2126,39 @@ export default function CoinMasterApp() {
     };
   }, [user?.id, watchlistRetryKey]);
 
+  useEffect(() => {
+    if (!user?.id || activeTab !== "market-alerts") return undefined;
+    let active = true;
+    const refreshAlertStatus = async () => {
+      if (watchlistSavingRef.current || pendingWatchlistSaveRef.current) return;
+      try {
+        const preferences = await loadWatchlistPreferencesFromSupabase(user.id);
+        if (
+          !active ||
+          currentUserIdRef.current !== user.id ||
+          watchlistOwnerRef.current !== user.id
+        ) return;
+        watchlistSymbolsRef.current = preferences.watchlist;
+        priceAlertsRef.current = preferences.alerts;
+        setWatchlistSymbols(preferences.watchlist);
+        setPriceAlerts(preferences.alerts);
+      } catch (error) {
+        if (!active || currentUserIdRef.current !== user.id) return;
+        console.error("Background alert status refresh error:", error);
+        setWatchlistError(
+          "Triggered alert status could not be refreshed. Retry loading your alerts.",
+        );
+      }
+    };
+
+    void refreshAlertStatus();
+    const interval = globalThis.setInterval(refreshAlertStatus, 30_000);
+    return () => {
+      active = false;
+      globalThis.clearInterval(interval);
+    };
+  }, [activeTab, user?.id]);
+
   const applySessionUser = useCallback((nextUser, fromAuthEvent = false) => {
     const nextUserId = nextUser?.id || null;
     const accountChanged = currentUserIdRef.current !== nextUserId;
@@ -1669,12 +2181,13 @@ export default function CoinMasterApp() {
           const savedTab = globalThis.localStorage.getItem(
             `${ACTIVE_TAB_STORAGE_KEY}.${nextUserId}`,
           );
+          const restoredTab = LEGACY_APP_SECTION_IDS[savedTab] || savedTab;
           setActiveTab(
-            APP_SECTION_IDS.includes(savedTab) &&
-              (savedTab !== "backend" ||
+            APP_SECTION_IDS.includes(restoredTab) &&
+              (restoredTab !== "backend" ||
                 nextUser?.app_metadata?.admin === true ||
                 nextUser?.app_metadata?.admin === "true")
-              ? savedTab
+              ? restoredTab
               : "dashboard",
           );
           setNavigationPreferenceError("");
@@ -1704,6 +2217,7 @@ export default function CoinMasterApp() {
       setAlertAssetSymbol("BTC");
       setAlertCondition("above");
       setAlertThreshold("");
+      setAlertSendPush(false);
       setWatchlistLoading(Boolean(nextUser));
       setWatchlistSaving(false);
       setWatchlistError("");
@@ -1731,6 +2245,17 @@ export default function CoinMasterApp() {
       setSupportSuccess("");
       setSupportError("");
       setSupportSubmitting(false);
+      setPortfolioData(null);
+      setPortfolioLoading(false);
+      setPortfolioError("");
+      setPortfolioStale(false);
+      setPortfolioUpdatedAt(null);
+      setPortfolioBasisDrafts({});
+      setPortfolioBasisMessage("");
+      setPushSubscriptionCount(0);
+      setPushThisDeviceEnabled(false);
+      setPushSubscriptionLoading(Boolean(nextUser));
+      setPushSubscriptionError("");
       setDepositSubmitting(false);
       setDepositFeePercent(null);
       setDepositFeeLoading(Boolean(nextUser));
@@ -2551,6 +3076,61 @@ export default function CoinMasterApp() {
     backendRefreshKey,
   ]);
 
+  useEffect(() => {
+    let active = true;
+    if (!accountUserId || activeTab !== "backend" || !isAdmin) {
+      return () => {
+        active = false;
+      };
+    }
+
+    Promise.resolve()
+      .then(() => {
+        if (!active) return null;
+        setPryConfigLoading(true);
+        setPryConfigError("");
+        return requireSupabaseClient()
+          .from("pry_config")
+          .select(
+            "current_price, price_mode, lower_limit, upper_limit, movement_speed, volatility, paused",
+          )
+          .eq("asset", "PRY")
+          .maybeSingle();
+      })
+      .then(({ data, error } = {}) => {
+        if (!active || currentUserIdRef.current !== accountUserId) return;
+        if (error) throw error;
+        if (!data) {
+          throw new Error("PRY configuration is unavailable. Apply the PRY migration first.");
+        }
+        setPryConfig({
+          current_price: String(data.current_price),
+          price_mode: data.price_mode,
+          lower_limit: String(data.lower_limit),
+          upper_limit: String(data.upper_limit),
+          movement_speed: String(data.movement_speed),
+          volatility: String(data.volatility),
+          paused: data.paused === true,
+        });
+      })
+      .catch((error) => {
+        if (!active || currentUserIdRef.current !== accountUserId) return;
+        console.error("PRY admin configuration load error:", error);
+        setPryConfigError(
+          error?.message || "Could not load PRY price settings.",
+        );
+      })
+      .finally(() => {
+        if (active && currentUserIdRef.current === accountUserId) {
+          setPryConfigLoading(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [accountUserId, activeTab, isAdmin, backendRefreshKey]);
+
   // Load only the current user's wallet balances.
   const fetchWalletBalances = useCallback(
     (isCurrent = () => true) => {
@@ -3083,6 +3663,82 @@ export default function CoinMasterApp() {
     } finally {
       setTransferLoading(false);
       transferInFlightRef.current = false;
+    }
+  };
+
+  const handleSavePryConfig = async (event) => {
+    event.preventDefault();
+    if (!isAdmin || pryConfigSaving) return;
+
+    const numericSettings = [
+      pryConfig.current_price,
+      pryConfig.lower_limit,
+      pryConfig.upper_limit,
+      pryConfig.movement_speed,
+      pryConfig.volatility,
+    ].map(Number);
+    const [currentPrice, lowerLimit, upperLimit, movementSpeed, volatility] =
+      numericSettings;
+    if (
+      numericSettings.some((value) => !Number.isFinite(value)) ||
+      lowerLimit <= 0 ||
+      upperLimit < lowerLimit ||
+      currentPrice < lowerLimit ||
+      currentPrice > upperLimit ||
+      movementSpeed < 0 ||
+      movementSpeed > 5 ||
+      volatility < 0 ||
+      volatility > 100
+    ) {
+      setPryConfigError(
+        "Check the PRY price bounds, movement speed, and volatility values.",
+      );
+      return;
+    }
+
+    setPryConfigSaving(true);
+    setPryConfigError("");
+    setPryConfigMessage("");
+    try {
+      if (!globalThis.crypto?.randomUUID) {
+        throw new Error("Secure request IDs are unavailable in this browser.");
+      }
+      const { data, error } = await requireSupabaseClient().rpc(
+        "configure_pry",
+        {
+          p_current_price: currentPrice,
+          p_price_mode: pryConfig.price_mode,
+          p_lower_limit: lowerLimit,
+          p_upper_limit: upperLimit,
+          p_movement_speed: movementSpeed,
+          p_volatility: volatility,
+          p_paused: pryConfig.paused,
+          p_request_id: globalThis.crypto.randomUUID(),
+        },
+      );
+      if (error) throw error;
+      if (!data || typeof data !== "object") {
+        throw new Error("PRY settings were saved without a valid response.");
+      }
+      setPryConfig({
+        current_price: String(data.current_price),
+        price_mode: data.price_mode,
+        lower_limit: String(data.lower_limit),
+        upper_limit: String(data.upper_limit),
+        movement_speed: String(data.movement_speed),
+        volatility: String(data.volatility),
+        paused: data.paused === true,
+      });
+      setPryConfigMessage(
+        "PRY controls saved. The change is recorded in the admin audit history.",
+      );
+    } catch (error) {
+      console.error("PRY admin configuration save error:", error);
+      setPryConfigError(
+        error?.message || "Could not save PRY price settings.",
+      );
+    } finally {
+      setPryConfigSaving(false);
     }
   };
 
@@ -3941,8 +4597,11 @@ export default function CoinMasterApp() {
 
   const handleMarketCoinSelect = (coin) => {
     setMarketChart([]);
+    setMarketChartTimeframe("1D");
     setMarketChartLoading(true);
     setMarketChartError("");
+    setMarketChartUpdatedAt(null);
+    setMarketChartStale(false);
     setSelectedMarketCoin(coin);
   };
 
@@ -4235,6 +4894,105 @@ export default function CoinMasterApp() {
     };
   });
 
+  const marketEventItems = [
+    ...(Number.isFinite(
+      Number(marketGlobal?.market_cap_change_percentage_24h_usd),
+    ) &&
+    Math.abs(Number(marketGlobal.market_cap_change_percentage_24h_usd)) >= 2
+      ? [{
+          id: "global-market-cap",
+          title: `Total crypto market cap moved ${Number(marketGlobal.market_cap_change_percentage_24h_usd) >= 0 ? "+" : ""}${formatNumber(Number(marketGlobal.market_cap_change_percentage_24h_usd), appLocale, { maximumFractionDigits: 2 })}% over 24 hours`,
+          change: Number(marketGlobal.market_cap_change_percentage_24h_usd),
+          updatedAt: marketUpdatedAt,
+        }]
+      : []),
+    ...marketCoins
+      .filter((coin) => Math.abs(Number(coin.price_change_percentage_24h)) >= 5)
+      .sort((left, right) =>
+        Math.abs(Number(right.price_change_percentage_24h)) -
+        Math.abs(Number(left.price_change_percentage_24h)),
+      )
+      .slice(0, 7)
+      .map((coin) => ({
+        id: coin.id,
+        title: `${coin.name} (${coin.symbol?.toUpperCase()}) moved ${Number(coin.price_change_percentage_24h) >= 0 ? "+" : ""}${formatNumber(Number(coin.price_change_percentage_24h), appLocale, { maximumFractionDigits: 2 })}% over 24 hours`,
+        change: Number(coin.price_change_percentage_24h),
+        updatedAt: coin.last_updated || marketUpdatedAt,
+        coin,
+      })),
+  ];
+  const portfolioHistory = (portfolioData?.history || []).filter(
+    (snapshot) =>
+      snapshot.total_value_usd !== null &&
+      Number.isFinite(Number(snapshot.total_value_usd)),
+  );
+  const portfolioHistoryValues = portfolioHistory.map((snapshot) =>
+    Number(snapshot.total_value_usd),
+  );
+  const portfolioHistoryMin = portfolioHistoryValues.length
+    ? Math.min(...portfolioHistoryValues)
+    : 0;
+  const portfolioHistoryMax = portfolioHistoryValues.length
+    ? Math.max(...portfolioHistoryValues)
+    : 0;
+  const portfolioHistoryRange =
+    portfolioHistoryMax - portfolioHistoryMin || portfolioHistoryMax * 0.02 || 1;
+  const portfolioHistoryPolyline = portfolioHistoryValues
+    .map((value, index) => {
+      const x = portfolioHistoryValues.length > 1
+        ? (index / (portfolioHistoryValues.length - 1)) * 600
+        : 300;
+      const y = 110 - ((value - portfolioHistoryMin) / portfolioHistoryRange) * 100;
+      return `${x},${y}`;
+    })
+    .join(" ");
+
+  const timeframe = MARKET_CHART_TIMEFRAMES.find(
+    (item) => item.value === marketChartTimeframe,
+  ) || MARKET_CHART_TIMEFRAMES[2];
+  const chartEndAt = Number(marketChart.at(-1)?.[0]) || 0;
+  const chartCutoff = chartEndAt - timeframe.lookbackMs;
+  const visibleMarketChart = marketChart.filter(
+    (point) => Number(point[0]) >= chartCutoff,
+  );
+  const chartValues = visibleMarketChart.map((point) => Number(point[1]));
+  const chartMin = chartValues.length ? Math.min(...chartValues) : 0;
+  const chartMax = chartValues.length ? Math.max(...chartValues) : 0;
+  const chartRange = chartMax - chartMin || chartMax * 0.02 || 1;
+  const toChartPolyline = (values) =>
+    values
+      .map((value, index) => {
+        if (!Number.isFinite(value)) return null;
+        const x =
+          (index / Math.max(visibleMarketChart.length - 1, 1)) * 100;
+        const y = 100 - ((value - chartMin) / chartRange) * 100;
+        return `${x},${y}`;
+      })
+      .filter(Boolean)
+      .join(" ");
+  const marketChartPricePath = toChartPolyline(chartValues);
+  const marketChartSma20 = calculateSimpleMovingAverage(chartValues, 20);
+  const marketChartSma50 = calculateSimpleMovingAverage(chartValues, 50);
+  const marketChartRsi = calculateRelativeStrengthIndex(chartValues, 14).at(-1);
+  const marketChartSma20Path = toChartPolyline(marketChartSma20);
+  const marketChartSma50Path = toChartPolyline(marketChartSma50);
+  const marketCoinsWithPry = pryPublicConfig
+    ? [
+        ...marketCoins,
+        {
+          id: "pry",
+          symbol: "pry",
+          name: "CoinMaster PRY",
+          current_price: Number(pryPublicConfig.current_price),
+          market_cap: null,
+          market_cap_rank: null,
+          total_volume: null,
+          price_change_percentage_24h:
+            cryptoPrices.pry?.USD?.change ?? null,
+        },
+      ]
+    : marketCoins;
+
   const selectedAssetPrice = getCryptoPrice(
     cryptoPrices,
     selectedAsset.symbol,
@@ -4245,17 +5003,21 @@ export default function CoinMasterApp() {
     selectedDestinationAsset.symbol,
     currencyKey,
   );
+  const usableSelectedAssetPrice = pricesStale ? null : selectedAssetPrice;
+  const usableDestinationAssetPrice = pricesStale
+    ? null
+    : selectedDestinationAssetPrice;
   const parsedTradeAmount = Number(tradeAmount);
   const tradeEstimate =
-    Number.isFinite(selectedAssetPrice) &&
+    Number.isFinite(usableSelectedAssetPrice) &&
     Number.isFinite(parsedTradeAmount) &&
     parsedTradeAmount > 0
-      ? selectedAssetPrice * parsedTradeAmount
+      ? usableSelectedAssetPrice * parsedTradeAmount
       : null;
   const conversionEstimate = getConversionEstimate(
     tradeAmount,
-    selectedAssetPrice,
-    selectedDestinationAssetPrice,
+    usableSelectedAssetPrice,
+    usableDestinationAssetPrice,
   );
   const transactionTypes = [
     ...new Set([
@@ -4340,14 +5102,263 @@ export default function CoinMasterApp() {
   const withdrawalNetworkOptions = WITHDRAWAL_NETWORKS[withdrawMethod] || [];
 
   const openTradePreview = () => {
-    navigateToTab("trade");
+    navigateToTab("trade-estimator");
+  };
+
+  const handleConverterSubmit = async () => {
+    if (!user?.id || converterSubmitting || !converterQuote) return;
+    if (isConverterQuoteExpired(converterQuote)) {
+      setConverterQuoteError("The quote expired. Refresh it before confirming.");
+      setConverterQuoteRefreshKey((key) => key + 1);
+      setConverterConfirmationOpen(false);
+      return;
+    }
+
+    const signature = `${converterFromAsset}:${converterToAsset}:${converterAmount}`;
+    if (!converterRequestIdRef.current || converterRequestIdRef.current.signature !== signature) {
+      if (!globalThis.crypto?.randomUUID) {
+        setConverterQuoteError("Secure request IDs are unavailable in this browser.");
+        return;
+      }
+      converterRequestIdRef.current = {
+        signature,
+        id: globalThis.crypto.randomUUID(),
+      };
+    }
+
+    setConverterSubmitting(true);
+    setConverterQuoteError("");
+    setConverterMessage("");
+    try {
+      const {
+        data: { session },
+        error: sessionError,
+      } = await requireSupabaseClient().auth.getSession();
+      if (sessionError) throw sessionError;
+      if (!session?.access_token) throw new Error("Sign in to complete a conversion.");
+
+      const response = await fetch("/api/converter", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.access_token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          fromAsset: converterFromAsset,
+          toAsset: converterToAsset,
+          amount: Number(converterAmount),
+          requestId: converterRequestIdRef.current.id,
+          confirmedQuote: converterQuote,
+        }),
+      });
+      const result = await response.json();
+      if (!response.ok || result?.success !== true) {
+        if (response.status === 409) {
+          setConverterQuote(null);
+          setConverterQuoteRefreshKey((key) => key + 1);
+        }
+        throw new Error(result?.error || "Conversion could not be completed.");
+      }
+
+      converterRequestIdRef.current = null;
+      setConverterConfirmationOpen(false);
+      setConverterMessage(
+        `${formatAssetAmount(result.from_amount)} ${result.from_asset} converted to ${formatAssetAmount(result.net_amount)} ${result.to_asset}.`,
+      );
+      setConverterAmount("");
+
+      let refreshWarning = false;
+      try {
+        setWalletBalances(await loadWalletBalances(user.id));
+      } catch (error) {
+        console.error("Converted wallet balance refresh error:", error);
+        refreshWarning = true;
+      }
+      try {
+        const page = await loadTransactionPage(user.id, null, transactionTypeFilter);
+        if (page.error) throw page.error;
+        setTransactions(page.data || []);
+        setTransactionsHaveMore(page.hasMore);
+        setTransactionCursor(page.nextCursor);
+      } catch (error) {
+        console.error("Converted transaction refresh error:", error);
+        refreshWarning = true;
+      }
+      if (refreshWarning) {
+        setConverterMessage((message) =>
+          `${message} The conversion completed, but some displayed account data could not refresh; reload or retry.`,
+        );
+      }
+    } catch (error) {
+      console.error("Internal conversion request error:", error);
+      setConverterQuoteError(
+        error?.message || "Conversion could not be completed.",
+      );
+    } finally {
+      setConverterSubmitting(false);
+    }
+  };
+
+  const handleExportPortfolioCsv = () => {
+    setCsvExportError("");
+    try {
+      const exportedAt = new Date().toISOString();
+      downloadCsv(
+        "coinmaster-portfolio.csv",
+        [
+          "asset",
+          "quantity",
+          "unit_price",
+          "value",
+          "valuation_currency",
+          "allocation_percent",
+          "cost_basis_usd",
+          "unrealized_pnl_usd",
+          "basis_known",
+          "exported_at",
+        ],
+        pricedPortfolioAssets.map((asset) => {
+          const accounting = portfolioData?.holdings?.find(
+            (holding) => holding.asset === asset.asset,
+          );
+          return [
+            asset.asset,
+            asset.balance,
+            asset.price ?? "",
+            asset.value ?? "",
+            asset.price === undefined ? "" : displayCurrency,
+            asset.allocation ?? "",
+            accounting?.basis_known
+              ? accounting.cost_basis_usd ?? ""
+              : "",
+            accounting?.unrealized_pnl_usd ?? "",
+            accounting?.basis_known ?? false,
+            exportedAt,
+          ];
+        }),
+      );
+    } catch (error) {
+      console.error("Portfolio CSV export error:", error);
+      setCsvExportError("Could not export the portfolio CSV.");
+    }
+  };
+
+  const handleExportPortfolioHistoryCsv = () => {
+    setCsvExportError("");
+    try {
+      downloadCsv(
+        "coinmaster-portfolio-history.csv",
+        [
+          "snapshot_at",
+          "total_value_usd",
+          "cost_basis_usd",
+          "unrealized_pnl_usd",
+          "realized_pnl_usd",
+          "pricing_complete",
+          "basis_complete",
+        ],
+        (portfolioData?.history || []).map((snapshot) => [
+          snapshot.snapshot_at,
+          snapshot.total_value_usd ?? "",
+          snapshot.cost_basis_usd ?? "",
+          snapshot.unrealized_pnl_usd ?? "",
+          snapshot.realized_pnl_usd ?? "",
+          snapshot.pricing_complete,
+          snapshot.basis_complete,
+        ]),
+      );
+    } catch (error) {
+      console.error("Portfolio history CSV export error:", error);
+      setCsvExportError("Could not export portfolio performance history.");
+    }
+  };
+
+  const handlePortfolioBasisSubmit = async (event, asset) => {
+    event.preventDefault();
+    const wallet = walletBalances.find((item) => item.asset === asset);
+    const totalCost = portfolioBasisDrafts[asset]?.trim();
+    if (!user?.id || !wallet || !totalCost || !/^\d+(?:\.\d+)?$/.test(totalCost)) {
+      setPortfolioError("Enter a valid total cost basis in USD.");
+      return;
+    }
+    if (!Number.isFinite(Number(totalCost)) || Number(totalCost) < 0) {
+      setPortfolioError("Enter a valid non-negative total cost basis in USD.");
+      return;
+    }
+
+    setPortfolioBasisSavingAsset(asset);
+    setPortfolioError("");
+    setPortfolioBasisMessage("");
+    try {
+      const { error } = await requireSupabaseClient().rpc(
+        "set_portfolio_asset_basis",
+        {
+          p_asset: asset,
+          p_quantity: String(wallet.balance),
+          p_cost_basis_usd: totalCost,
+        },
+      );
+      if (error) throw error;
+      setPortfolioBasisDrafts((drafts) => ({ ...drafts, [asset]: "" }));
+      setPortfolioBasisMessage(
+        `${asset} cost basis saved. Future conversions will update its average-cost basis automatically.`,
+      );
+      setPortfolioRefreshKey((key) => key + 1);
+    } catch (error) {
+      console.error("Portfolio cost basis update error:", error);
+      setPortfolioError(
+        error?.message || "Could not save this asset's cost basis.",
+      );
+    } finally {
+      setPortfolioBasisSavingAsset(null);
+    }
+  };
+
+  const handleExportTransactionsCsv = () => {
+    setCsvExportError("");
+    try {
+      downloadCsv(
+        "coinmaster-transactions-loaded.csv",
+        [
+          "transaction_id",
+          "type",
+          "status",
+          "asset",
+          "amount",
+          "from_asset",
+          "from_amount",
+          "gross_amount",
+          "fee_amount",
+          "net_amount",
+          "quote_updated_at",
+          "created_at",
+        ],
+        transactions.map((transaction) => [
+          transaction.id,
+          transaction.type,
+          transaction.status,
+          transaction.currency,
+          transaction.amount,
+          transaction.from_asset ?? "",
+          transaction.from_amount ?? "",
+          transaction.gross_amount ?? "",
+          transaction.fee_amount ?? "",
+          transaction.net_amount ?? "",
+          transaction.quote_updated_at ?? "",
+          transaction.created_at,
+        ]),
+      );
+    } catch (error) {
+      console.error("Transaction CSV export error:", error);
+      setCsvExportError("Could not export the loaded transactions CSV.");
+    }
   };
 
   const navigateToTab = (tab) => {
     if (!APP_SECTION_IDS.includes(tab)) return;
     if (tab === "backend" && !isAdmin) return;
 
-    if (tab !== "transaction-history" && transactionTypeFilter !== "all") {
+    if (tab !== "transactions" && transactionTypeFilter !== "all") {
       setTransactionTypeFilter("all");
     }
     setActiveTab(tab);
@@ -4445,6 +5456,114 @@ export default function CoinMasterApp() {
     await saveWatchlistPreferences(nextSymbols, priceAlerts);
   };
 
+  const handleEnableMarketAlertPush = async () => {
+    setPushSubscriptionError("");
+    const applicationServerKey =
+      process.env.NEXT_PUBLIC_WEB_PUSH_VAPID_PUBLIC_KEY;
+    if (
+      !user?.id ||
+      !applicationServerKey ||
+      !("serviceWorker" in navigator) ||
+      !("PushManager" in globalThis) ||
+      !("Notification" in globalThis)
+    ) {
+      setPushSubscriptionError(
+        "Push notifications are not configured or supported in this browser.",
+      );
+      return;
+    }
+
+    setPushSubscriptionSaving(true);
+    try {
+      let permission = Notification.permission;
+      if (permission === "default") {
+        permission = await Notification.requestPermission();
+      }
+      if (permission !== "granted") {
+        throw new Error("Allow notifications in your browser to enable push alerts.");
+      }
+
+      const registration = await navigator.serviceWorker.register("/sw.js", {
+        scope: "/",
+        updateViaCache: "none",
+      });
+      let subscription = await registration.pushManager.getSubscription();
+      if (!subscription) {
+        subscription = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: decodeBase64Url(applicationServerKey),
+        });
+      }
+      const serialized = subscription.toJSON();
+      if (
+        !serialized.endpoint ||
+        !serialized.keys?.p256dh ||
+        !serialized.keys?.auth
+      ) {
+        throw new Error("The browser returned an incomplete push subscription.");
+      }
+
+      const { error } = await requireSupabaseClient()
+        .from("market_alert_push_subscriptions")
+        .upsert({
+          user_id: user.id,
+          endpoint: serialized.endpoint,
+          p256dh: serialized.keys.p256dh,
+          auth: serialized.keys.auth,
+          updated_at: new Date().toISOString(),
+        }, { onConflict: "endpoint" });
+      if (error) throw error;
+
+      const { data: subscriptions, error: countError } =
+        await requireSupabaseClient()
+          .from("market_alert_push_subscriptions")
+          .select("id")
+          .eq("user_id", user.id);
+      if (countError) throw countError;
+      setPushSubscriptionCount(subscriptions?.length || 0);
+      setPushThisDeviceEnabled(true);
+    } catch (error) {
+      console.error("Market alert push subscription error:", error);
+      setPushSubscriptionError(
+        error?.message || "Push notifications could not be enabled.",
+      );
+    } finally {
+      setPushSubscriptionSaving(false);
+    }
+  };
+
+  const handleDisableMarketAlertPush = async () => {
+    setPushSubscriptionError("");
+    setPushSubscriptionSaving(true);
+    try {
+      const registration = await navigator.serviceWorker?.getRegistration("/");
+      const subscription = await registration?.pushManager.getSubscription();
+      if (subscription) {
+        const { error } = await requireSupabaseClient()
+          .from("market_alert_push_subscriptions")
+          .delete()
+          .eq("user_id", user.id)
+          .eq("endpoint", subscription.endpoint);
+        if (error) throw error;
+        await subscription.unsubscribe();
+      }
+      const { data, error } = await requireSupabaseClient()
+        .from("market_alert_push_subscriptions")
+        .select("id")
+        .eq("user_id", user.id);
+      if (error) throw error;
+      setPushSubscriptionCount(data?.length || 0);
+      setPushThisDeviceEnabled(false);
+    } catch (error) {
+      console.error("Market alert push unsubscribe error:", error);
+      setPushSubscriptionError(
+        error?.message || "Push notifications could not be disabled.",
+      );
+    } finally {
+      setPushSubscriptionSaving(false);
+    }
+  };
+
   const handlePriceAlertSubmit = async (event) => {
     event.preventDefault();
     if (!user?.id || watchlistOwnerId !== user.id) return;
@@ -4453,6 +5572,10 @@ export default function CoinMasterApp() {
     const threshold = Number(alertThreshold);
     if (!Number.isFinite(threshold) || threshold <= 0) {
       setWatchlistError("Enter a price threshold greater than zero.");
+      return;
+    }
+    if (alertSendPush && pushSubscriptionCount === 0) {
+      setWatchlistError("Enable push notifications on a device before creating a push alert.");
       return;
     }
 
@@ -4468,10 +5591,12 @@ export default function CoinMasterApp() {
           threshold,
           triggeredAt: null,
           triggeredPrice: null,
+          pushEnabled: alertSendPush,
         },
       ];
       if (await saveWatchlistPreferences(watchlistSymbols, nextAlerts)) {
         setAlertThreshold("");
+        setAlertSendPush(false);
       }
     } catch (err) {
       console.error("Price alert creation error:", err);
@@ -4483,6 +5608,14 @@ export default function CoinMasterApp() {
     if (!user?.id || watchlistOwnerId !== user.id) return;
 
     const nextAlerts = priceAlerts.filter((alert) => alert.id !== alertId);
+    await saveWatchlistPreferences(watchlistSymbols, nextAlerts);
+  };
+
+  const togglePriceAlertPush = async (alertId, enabled) => {
+    if (enabled && pushSubscriptionCount === 0) return;
+    const nextAlerts = priceAlerts.map((alert) =>
+      alert.id === alertId ? { ...alert, pushEnabled: enabled } : alert,
+    );
     await saveWatchlistPreferences(watchlistSymbols, nextAlerts);
   };
 
@@ -5390,6 +6523,17 @@ export default function CoinMasterApp() {
           {tx(landingPreferenceError)}
         </p>
       )}
+      {pricesStale && (
+        <p
+          className="border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-200"
+          role="status"
+        >
+          {tx("Price data is stale. Trade estimates are disabled until fresh prices are available.")}
+          {pricesUpdatedAt
+            ? ` ${tx("Last updated")} ${formatDateTime(pricesUpdatedAt)}.`
+            : ""}
+        </p>
+      )}
 
       {mobileMenuOpen && (
         <>
@@ -5425,28 +6569,31 @@ export default function CoinMasterApp() {
               {[
                 { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
                 { id: "wallet", label: "Wallet", icon: Wallet },
-                ...(isAdmin
-                  ? [{ id: "backend", label: "Backend", icon: Settings }]
-                  : []),
                 { id: "markets", label: "Markets", icon: BarChart3 },
-                { id: "trade", label: "Trade", icon: LineChart },
-                { id: "bot", label: "Automated Bot", icon: TrendingUp },
-                { id: "bot", label: "Automated Bot", icon: TrendingUp },
                 {
-                  id: "transaction-history",
-                  label: "Transaction History",
-                  icon: History,
+                  id: "trade-estimator",
+                  label: "Trade Estimator",
+                  icon: LineChart,
                 },
-                { id: "investments", label: "Investments", icon: TrendingUp },
-                { id: "mining", label: "Mining", icon: Pickaxe },
+                { id: "converter", label: "Converter", icon: ArrowRight },
+                { id: "bot-trading", label: "Bot Trading", icon: TrendingUp },
+                { id: "market-alerts", label: "Market Alerts", icon: Bell },
                 {
                   id: "watchlist",
-                  label: "Watchlist & Price Alerts",
+                  label: "Watchlist",
                   icon: Star,
+                },
+                {
+                  id: "transactions",
+                  label: "Transactions",
+                  icon: History,
                 },
                 { id: "portfolio", label: "Portfolio", icon: PieChart },
                 { id: "settings", label: "Account Settings", icon: Settings },
                 { id: "support", label: "Help & Support", icon: HelpCircle },
+                ...(isAdmin
+                  ? [{ id: "backend", label: "Backend", icon: Settings }]
+                  : []),
               ].map((item) => {
                 const IconComp = item.icon;
                 const isActive = activeTab === item.id;
@@ -5575,22 +6722,27 @@ export default function CoinMasterApp() {
                 <div className="space-y-1">
                   {[
                     { id: "markets", label: "Markets", icon: BarChart3 },
-                    { id: "trade", label: "Trade", icon: LineChart },
                     {
-                      id: "transaction-history",
-                      label: "Transaction History",
-                      icon: History,
+                      id: "trade-estimator",
+                      label: "Trade Estimator",
+                      icon: LineChart,
                     },
+                    { id: "converter", label: "Converter", icon: ArrowRight },
                     {
-                      id: "investments",
-                      label: "Investments",
+                      id: "bot-trading",
+                      label: "Bot Trading",
                       icon: TrendingUp,
                     },
-                    { id: "mining", label: "Mining", icon: Pickaxe },
                     {
-                      id: "watchlist",
-                      label: "Watchlist & Alerts",
-                      icon: Star,
+                      id: "market-alerts",
+                      label: "Market Alerts",
+                      icon: Bell,
+                    },
+                    { id: "watchlist", label: "Watchlist", icon: Star },
+                    {
+                      id: "transactions",
+                      label: "Transactions",
+                      icon: History,
                     },
                   ].map((item) => {
                     const IconComp = item.icon;
@@ -5726,6 +6878,106 @@ export default function CoinMasterApp() {
                   {tx(backendActionMessage)}
                 </p>
               )}
+
+              <form
+                onSubmit={handleSavePryConfig}
+                className="space-y-4 rounded-2xl border border-violet-500/20 bg-[#12141a] p-5"
+              >
+                <div>
+                  <h2 className="font-semibold">{tx("PRY price controls")}</h2>
+                  <p className="mt-1 text-[11px] leading-relaxed text-zinc-400">
+                    {tx("Set the internal PRY price, movement mode, limits, speed, volatility, and pause state. Every save is checked by the admin-only database function and recorded in the audit log.")}
+                  </p>
+                </div>
+                {pryConfigLoading && (
+                  <p className="text-xs text-zinc-400" role="status">
+                    {tx("Loading PRY controls…")}
+                  </p>
+                )}
+                {pryConfigError && (
+                  <p className="text-xs text-rose-300" role="alert">
+                    {tx(pryConfigError)}
+                  </p>
+                )}
+                {pryConfigMessage && (
+                  <p className="text-xs text-emerald-300" role="status">
+                    {tx(pryConfigMessage)}
+                  </p>
+                )}
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  {[
+                    ["current_price", "Current PRY price", "0.000000000001", "any"],
+                    ["lower_limit", "Lower price limit", "0.000000000001", "any"],
+                    ["upper_limit", "Upper price limit", "0.000000000001", "any"],
+                    ["movement_speed", "Movement speed (%)", "0", "0.0001"],
+                    ["volatility", "Volatility (%)", "0", "0.1"],
+                  ].map(([field, label, min, step]) => (
+                    <label key={field} className="space-y-1 text-xs text-zinc-400">
+                      <span>{tx(label)}</span>
+                      <input
+                        type="number"
+                        required
+                        min={min}
+                        max={field === "movement_speed" ? "5" : field === "volatility" ? "100" : undefined}
+                        step={step}
+                        value={pryConfig[field]}
+                        disabled={pryConfigLoading || pryConfigSaving}
+                        onChange={(event) => {
+                          setPryConfig((current) => ({
+                            ...current,
+                            [field]: event.target.value,
+                          }));
+                          setPryConfigMessage("");
+                        }}
+                        className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white disabled:opacity-50"
+                      />
+                    </label>
+                  ))}
+                  <label className="space-y-1 text-xs text-zinc-400">
+                    <span>{tx("Price mode")}</span>
+                    <select
+                      value={pryConfig.price_mode}
+                      disabled={pryConfigLoading || pryConfigSaving}
+                      onChange={(event) =>
+                        setPryConfig((current) => ({
+                          ...current,
+                          price_mode: event.target.value,
+                        }))
+                      }
+                      className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white disabled:opacity-50"
+                    >
+                      {["Rise", "Fall", "Still", "Auto"].map((mode) => (
+                        <option key={mode} value={mode}>{tx(mode)}</option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+                <label className="flex items-center gap-2 text-xs text-zinc-300">
+                  <input
+                    type="checkbox"
+                    checked={pryConfig.paused}
+                    disabled={pryConfigLoading || pryConfigSaving}
+                    onChange={(event) =>
+                      setPryConfig((current) => ({
+                        ...current,
+                        paused: event.target.checked,
+                      }))
+                    }
+                    className="accent-violet-500"
+                  />
+                  {tx("Pause PRY price movement")}
+                </label>
+                <button
+                  type="submit"
+                  disabled={pryConfigLoading || pryConfigSaving}
+                  className="rounded-lg bg-violet-500 px-4 py-2.5 text-xs font-semibold text-white disabled:opacity-50"
+                >
+                  {pryConfigSaving ? tx("Saving…") : tx("Save PRY controls")}
+                </button>
+                <p className="text-[10px] leading-relaxed text-zinc-500">
+                  {tx("Automatic movement requires an external scheduler to call the protected PRY engine endpoint. No recurring scheduler is configured by this change.")}
+                </p>
+              </form>
 
               <nav
                 aria-label={tx("Backend sections")}
@@ -6868,7 +8120,7 @@ export default function CoinMasterApp() {
                     {tx("Recent Transactions (Quick View)")}
                   </h2>
                   <button
-                    onClick={() => navigateToTab("transaction-history")}
+                    onClick={() => navigateToTab("transactions")}
                     className="text-xs text-blue-400 hover:underline font-medium"
                   >
                     {tx("View Transaction History →")}
@@ -6943,14 +8195,7 @@ export default function CoinMasterApp() {
                       {selectedAsset.symbol} / {displayCurrency}
                     </span>
                     <span className="text-emerald-400 font-mono text-sm">
-                      {formatCurrency(
-                        getCryptoPrice(
-                          cryptoPrices,
-                          selectedAsset.symbol,
-                          currencyKey,
-                        ),
-                        displayCurrency,
-                      )}
+                      {formatCurrency(usableSelectedAssetPrice, displayCurrency)}
                     </span>
                   </div>
                   <button
@@ -6971,7 +8216,7 @@ export default function CoinMasterApp() {
 
                 <div className="bg-[#161821] border border-zinc-800/80 rounded-xl p-4 space-y-4">
                   <div className="grid grid-cols-3 gap-2 p-1 bg-zinc-900 rounded-lg">
-                    {["buy", "sell", "convert"].map((act) => (
+                    {["buy", "sell"].map((act) => (
                       <button
                         key={act}
                         onClick={() => setTradeAction(act)}
@@ -6996,11 +8241,7 @@ export default function CoinMasterApp() {
                       }
                       asset={selectedAsset.symbol}
                       displayCurrency={displayCurrency}
-                      assetPrice={getCryptoPrice(
-                        cryptoPrices,
-                        selectedAsset.symbol,
-                        currencyKey,
-                      )}
+                      assetPrice={usableSelectedAssetPrice}
                       amount={tradeAmount}
                       onAmountChange={setTradeAmount}
                       translate={tx}
@@ -7072,11 +8313,14 @@ export default function CoinMasterApp() {
                       </div>
                       <p className="self-end text-[10px] text-zinc-500">
                         {tx("Reference price")} · {selectedAsset.symbol}:{" "}
-                        {formatCurrency(selectedAssetPrice, displayCurrency)}
+                        {formatCurrency(
+                          usableSelectedAssetPrice,
+                          displayCurrency,
+                        )}
                         {" · "}
                         {selectedDestinationAsset.symbol}:{" "}
                         {formatCurrency(
-                          selectedDestinationAssetPrice,
+                          usableDestinationAssetPrice,
                           displayCurrency,
                         )}
                       </p>
@@ -7127,6 +8371,19 @@ export default function CoinMasterApp() {
                     {tx("Retry")}
                   </button>
                 </div>
+              )}
+              {pryPublicError && (
+                <p className="rounded-xl border border-amber-500/20 bg-amber-500/5 p-3 text-xs text-amber-200" role="status">
+                  {tx(pryPublicError)}
+                </p>
+              )}
+              {marketUpdatedAt && (
+                <p className="text-[10px] text-zinc-500" role="status">
+                  {tx("Market data last updated")} {formatDateTime(marketUpdatedAt)}.
+                  {marketStale
+                    ? ` ${tx("This data may be outdated; refresh before relying on it.")}`
+                    : ""}
+                </p>
               )}
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                 {[
@@ -7195,6 +8452,115 @@ export default function CoinMasterApp() {
                   </div>
                 ))}
               </div>
+              <div className="grid gap-4 lg:grid-cols-2">
+                <section className="rounded-2xl border border-zinc-800 bg-[#12141a] p-5">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <h2 className="font-semibold">{tx("Crypto news")}</h2>
+                      <p className="mt-1 text-[10px] text-zinc-500">
+                        {tx("Headlines from CryptoSlate and CoinDesk")}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setMarketNewsRefreshKey((key) => key + 1)
+                      }
+                      disabled={marketNewsLoading}
+                      className="rounded-lg border border-zinc-700 px-3 py-2 text-[10px] text-zinc-300 disabled:opacity-50"
+                    >
+                      {marketNewsLoading ? tx("Refreshing…") : tx("Refresh")}
+                    </button>
+                  </div>
+                  {marketNewsUpdatedAt && (
+                    <p className="mt-2 text-[10px] text-zinc-500" role="status">
+                      {tx("Feed checked")} {formatDateTime(marketNewsUpdatedAt)}
+                      {marketNewsStale
+                        ? ` · ${tx("Some data may be outdated.")}`
+                        : ""}
+                    </p>
+                  )}
+                  {marketNewsError && (
+                    <p className="mt-3 text-xs text-amber-300" role="status">
+                      {tx(marketNewsError)}
+                    </p>
+                  )}
+                  {marketNews.length ? (
+                    <ul className="mt-3 divide-y divide-zinc-800">
+                      {marketNews.slice(0, 7).map((item) => (
+                        <li key={item.url} className="py-3">
+                          <a
+                            href={item.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-xs font-medium text-zinc-200 hover:text-blue-300"
+                          >
+                            {item.title}
+                          </a>
+                          {item.summary && (
+                            <p className="mt-1 text-[10px] leading-5 text-zinc-400">
+                              {item.summary}
+                            </p>
+                          )}
+                          <p className="mt-1 text-[10px] text-zinc-600">
+                            {item.source} · {formatDateTime(item.publishedAt)}
+                          </p>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="mt-4 text-xs text-zinc-500" role="status">
+                      {marketNewsLoading
+                        ? tx("Loading news…")
+                        : tx("No headlines are currently available.")}
+                    </p>
+                  )}
+                </section>
+                <section className="rounded-2xl border border-zinc-800 bg-[#12141a] p-5">
+                  <h2 className="font-semibold">{tx("Notable market events")}</h2>
+                  <p className="mt-1 text-[10px] text-zinc-500">
+                    {tx(
+                      "Detected from live 24-hour market moves; this is not an official event calendar.",
+                    )}
+                  </p>
+                  {marketEventItems.length ? (
+                    <ul className="mt-3 divide-y divide-zinc-800">
+                      {marketEventItems.slice(0, 8).map((event) => (
+                        <li
+                          key={event.id}
+                          className="flex items-start justify-between gap-3 py-3"
+                        >
+                          <div>
+                            <p className="text-xs text-zinc-200">{event.title}</p>
+                            <p className="mt-1 text-[10px] text-zinc-600">
+                              {event.updatedAt
+                                ? formatDateTime(event.updatedAt)
+                                : tx("Awaiting market update")}
+                            </p>
+                          </div>
+                          <span
+                            className={`shrink-0 text-xs font-mono ${
+                              event.change >= 0
+                                ? "text-emerald-400"
+                                : "text-rose-400"
+                            }`}
+                          >
+                            {event.change >= 0 ? "+" : ""}
+                            {formatNumber(event.change, appLocale, {
+                              maximumFractionDigits: 2,
+                            })}
+                            %
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="mt-4 text-xs text-zinc-500">
+                      {tx("No notable 24-hour moves are detected.")}
+                    </p>
+                  )}
+                </section>
+              </div>
               <div className="grid gap-3 md:grid-cols-[minmax(220px,1fr)_180px_220px]">
                 <label className="relative">
                   <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
@@ -7248,13 +8614,13 @@ export default function CoinMasterApp() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-800/70">
-                    {marketCoins
+                    {marketCoinsWithPry
                       .filter((coin) => {
                         const query = marketSearch.trim().toLowerCase();
                         if (query && !`${coin.name} ${coin.symbol}`.toLowerCase().includes(query)) return false;
                         if (marketFilter === "gainers") return coin.price_change_percentage_24h > 0;
                         if (marketFilter === "losers") return coin.price_change_percentage_24h < 0;
-                        if (marketFilter === "top10") return coin.market_cap_rank <= 10;
+                        if (marketFilter === "top10") return coin.id !== "pry" && coin.market_cap_rank <= 10;
                         return true;
                       })
                       .sort((a, b) => {
@@ -7270,11 +8636,17 @@ export default function CoinMasterApp() {
                           <td className="px-4 py-4">
                             <button type="button" onClick={() => handleMarketCoinSelect(coin)} className="text-left">
                               <p className="font-semibold text-zinc-100">{coin.name}</p>
-                              <p className="mt-1 text-zinc-500">{coin.symbol?.toUpperCase()} · #{coin.market_cap_rank}</p>
+                              <p className="mt-1 text-zinc-500">
+                                {coin.symbol?.toUpperCase()}
+                                {coin.market_cap_rank ? ` · #${coin.market_cap_rank}` : ` · ${tx("Internal asset")}`}
+                              </p>
                             </button>
                           </td>
                           <td className="px-4 py-4 text-right font-mono text-zinc-200">
-                            {formatCurrency(Number(coin.current_price), displayCurrency)}
+                            {formatCurrency(
+                              Number(coin.current_price),
+                              coin.id === "pry" ? "USD" : displayCurrency,
+                            )}
                           </td>
                           <td
                             className={`px-4 py-4 text-right font-mono ${
@@ -7289,8 +8661,18 @@ export default function CoinMasterApp() {
                               ? tx("Unavailable")
                               : `${coin.price_change_percentage_24h >= 0 ? "+" : ""}${formatNumber(Number(coin.price_change_percentage_24h), appLocale, { maximumFractionDigits: 2 })}%`}
                           </td>
-                          <td className="px-4 py-4 text-right font-mono text-zinc-300">{formatCurrency(Number(coin.market_cap), displayCurrency)}</td>
-                          <td className="px-4 py-4 text-right font-mono text-zinc-300">{formatCurrency(Number(coin.total_volume), displayCurrency)}</td>
+                          <td className="px-4 py-4 text-right font-mono text-zinc-300">
+                            {coin.market_cap != null &&
+                            Number.isFinite(Number(coin.market_cap))
+                              ? formatCurrency(Number(coin.market_cap), displayCurrency)
+                              : tx("Not applicable")}
+                          </td>
+                          <td className="px-4 py-4 text-right font-mono text-zinc-300">
+                            {coin.total_volume != null &&
+                            Number.isFinite(Number(coin.total_volume))
+                              ? formatCurrency(Number(coin.total_volume), displayCurrency)
+                              : tx("Not applicable")}
+                          </td>
                           <td className="px-4 py-4 text-right">
                             <button
                               type="button"
@@ -7311,14 +8693,27 @@ export default function CoinMasterApp() {
                     <div className="flex items-center gap-3">
                       <div>
                         <h2 className="font-semibold">{selectedMarketCoin.name}</h2>
-                        <p className="text-xs text-zinc-500">{selectedMarketCoin.symbol?.toUpperCase()} · #{selectedMarketCoin.market_cap_rank}</p>
+                        <p className="text-xs text-zinc-500">
+                          {selectedMarketCoin.symbol?.toUpperCase()}
+                          {selectedMarketCoin.market_cap_rank
+                            ? ` · #${selectedMarketCoin.market_cap_rank}`
+                            : ` · ${tx("Internal asset")}`}
+                        </p>
                       </div>
                     </div>
+                    <a
+                      href={`/markets/${encodeURIComponent(selectedMarketCoin.id)}`}
+                      className="rounded-lg border border-blue-500/30 px-3 py-2 text-xs text-blue-300 hover:bg-blue-500/10"
+                    >
+                      {tx("Open detail page")}
+                    </a>
                     <button
                       type="button"
                       onClick={() => {
                         setMarketChart([]);
                         setMarketChartError("");
+                        setMarketChartUpdatedAt(null);
+                        setMarketChartStale(false);
                         setSelectedMarketCoin(null);
                       }}
                       className="rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-300"
@@ -7327,53 +8722,118 @@ export default function CoinMasterApp() {
                     </button>
                   </div>
                   <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                    {[
-                      ["Price", formatCurrency(Number(selectedMarketCoin.current_price), displayCurrency)],
-                      ["24h change", `${selectedMarketCoin.price_change_percentage_24h >= 0 ? "+" : ""}${formatNumber(Number(selectedMarketCoin.price_change_percentage_24h), appLocale, { maximumFractionDigits: 2 })}%`],
-                      ["Market cap", formatCurrency(Number(selectedMarketCoin.market_cap), displayCurrency)],
-                      ["24h volume", formatCurrency(Number(selectedMarketCoin.total_volume), displayCurrency)],
-                    ].map(([label, value]) => (
+                    {(selectedMarketCoin.id === "pry"
+                      ? [
+                          ["Price", formatCurrency(Number(selectedMarketCoin.current_price), "USD")],
+                          ["Price mode", pryPublicConfig?.price_mode || "Unavailable"],
+                          ["Price limits", `${formatCurrency(Number(pryPublicConfig?.lower_limit), "USD")} – ${formatCurrency(Number(pryPublicConfig?.upper_limit), "USD")}`],
+                          ["Movement", pryPublicConfig?.paused ? "Paused" : "Enabled"],
+                        ]
+                      : [
+                          ["Price", formatCurrency(Number(selectedMarketCoin.current_price), displayCurrency)],
+                          ["24h change", selectedMarketCoin.price_change_percentage_24h == null ? tx("Unavailable") : `${selectedMarketCoin.price_change_percentage_24h >= 0 ? "+" : ""}${formatNumber(Number(selectedMarketCoin.price_change_percentage_24h), appLocale, { maximumFractionDigits: 2 })}%`],
+                          ["Market cap", formatCurrency(Number(selectedMarketCoin.market_cap), displayCurrency)],
+                          ["24h volume", formatCurrency(Number(selectedMarketCoin.total_volume), displayCurrency)],
+                        ]
+                    ).map(([label, value]) => (
                       <div key={label} className="rounded-xl border border-zinc-800 bg-zinc-950/50 p-3">
                         <p className="text-[10px] uppercase text-zinc-500">{tx(label)}</p>
-                        <p className="mt-1 text-sm font-semibold text-zinc-100">{value}</p>
+                        <p className="mt-1 text-sm font-semibold text-zinc-100">{tx(value)}</p>
                       </div>
+                    ))}
+                  </div>
+                  <div className="mt-4 flex flex-wrap gap-2" aria-label={tx("Chart timeframe")}>
+                    {MARKET_CHART_TIMEFRAMES.map((item) => (
+                      <button
+                        key={item.value}
+                        type="button"
+                        aria-pressed={marketChartTimeframe === item.value}
+                        onClick={() => {
+                          setMarketChartTimeframe(item.value);
+                          setMarketChartLoading(true);
+                          setMarketChartError("");
+                        }}
+                        className={`rounded-lg px-3 py-2 text-xs ${
+                          marketChartTimeframe === item.value
+                            ? "bg-blue-500/20 text-blue-200"
+                            : "border border-zinc-800 text-zinc-400 hover:text-white"
+                        }`}
+                      >
+                        {item.value}
+                      </button>
                     ))}
                   </div>
                   <div className="mt-4 h-64 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
                     {marketChartLoading ? (
-                      <div className="flex h-full items-center justify-center text-xs text-zinc-500">{tx("Loading 7-day chart…")}</div>
+                      <div className="flex h-full items-center justify-center text-xs text-zinc-500">
+                        {tx(`Loading ${marketChartTimeframe} chart…`)}
+                      </div>
                     ) : marketChartError ? (
                       <div className="flex h-full items-center justify-center text-xs text-amber-300">{tx(marketChartError)}</div>
-                    ) : marketChart.length > 1 ? (
-                      (() => {
-                        const values = marketChart.map((point) => Number(point[1])).filter(Number.isFinite);
-                        const min = Math.min(...values);
-                        const max = Math.max(...values);
-                        const range = max - min || 1;
-                        const points = values.map((value, index) => {
-                          const x = (index / Math.max(values.length - 1, 1)) * 100;
-                          const y = 100 - ((value - min) / range) * 100;
-                          return `${x},${y}`;
-                        }).join(" ");
-                        return (
-                          <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="h-full w-full" role="img" aria-label={tx("Seven-day crypto price chart")}>
-                            <polyline fill="none" stroke="#3b82f6" strokeWidth="1.2" vectorEffect="non-scaling-stroke" points={points} />
-                          </svg>
-                        );
-                      })()
+                    ) : visibleMarketChart.length > 1 ? (
+                      <svg
+                        viewBox="0 0 100 100"
+                        preserveAspectRatio="none"
+                        className="h-full w-full"
+                        role="img"
+                        aria-label={tx(`${selectedMarketCoin.name} ${marketChartTimeframe} price chart`)}
+                      >
+                        <polyline
+                          fill="none"
+                          stroke="#3b82f6"
+                          strokeWidth="1.2"
+                          vectorEffect="non-scaling-stroke"
+                          points={marketChartPricePath}
+                        />
+                        <polyline
+                          fill="none"
+                          stroke="#22d3ee"
+                          strokeWidth="1"
+                          vectorEffect="non-scaling-stroke"
+                          points={marketChartSma20Path}
+                        />
+                        <polyline
+                          fill="none"
+                          stroke="#f59e0b"
+                          strokeWidth="1"
+                          vectorEffect="non-scaling-stroke"
+                          points={marketChartSma50Path}
+                        />
+                      </svg>
                     ) : (
                       <div className="flex h-full items-center justify-center text-xs text-zinc-500">{tx("Chart unavailable")}</div>
                     )}
                   </div>
+                  <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-zinc-400">
+                    <span className="text-blue-300">{tx("Price")}</span>
+                    <span className="text-cyan-300">{tx("SMA 20")}</span>
+                    <span className="text-amber-300">{tx("SMA 50")}</span>
+                    <span>
+                      {tx("RSI 14")}:{" "}
+                      {Number.isFinite(marketChartRsi)
+                        ? formatNumber(marketChartRsi, appLocale, {
+                            maximumFractionDigits: 1,
+                          })
+                        : tx("Unavailable")}
+                    </span>
+                  </div>
+                  {marketChartUpdatedAt && (
+                    <p className="mt-2 text-[10px] text-zinc-500" role="status">
+                      {tx("Chart data last updated")} {formatDateTime(marketChartUpdatedAt)}.
+                      {marketChartStale
+                        ? ` ${tx("This chart may be outdated.")}`
+                        : ""}
+                    </p>
+                  )}
                 </div>
               )}
             </section>
           )}
 
-          {activeTab === "trade" && (
+          {activeTab === "trade-estimator" && (
             <section className="mx-auto max-w-3xl space-y-6">
               <div>
-                <h1 className="text-xl font-bold">{tx("Trade")}</h1>
+                <h1 className="text-xl font-bold">{tx("Trade Estimator")}</h1>
               </div>
               <div className="space-y-5 rounded-2xl border border-zinc-800 bg-[#12141a] p-5 sm:p-6">
                 <div className="grid gap-4 sm:grid-cols-2">
@@ -7390,7 +8850,7 @@ export default function CoinMasterApp() {
                       onChange={(event) => setTradeAction(event.target.value)}
                       className="mt-1 w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2.5 text-xs text-white"
                     >
-                      {["buy", "sell", "convert"].map((action) => (
+                      {["buy", "sell"].map((action) => (
                         <option key={action} value={action}>
                           {tx(action).replace(/^./, (letter) =>
                             letter.toUpperCase(),
@@ -7493,11 +8953,7 @@ export default function CoinMasterApp() {
                     label="Asset quantity"
                     asset={selectedAsset.symbol}
                     displayCurrency={displayCurrency}
-                    assetPrice={getCryptoPrice(
-                      cryptoPrices,
-                      selectedAsset.symbol,
-                      currencyKey,
-                    )}
+                    assetPrice={usableSelectedAssetPrice}
                     amount={tradeAmount}
                     onAmountChange={setTradeAmount}
                     translate={tx}
@@ -7510,7 +8966,10 @@ export default function CoinMasterApp() {
                       {tx("Reference price")}
                     </span>
                     <span className="font-mono text-zinc-200">
-                      {formatCurrency(selectedAssetPrice, displayCurrency)}
+                      {formatCurrency(
+                        usableSelectedAssetPrice,
+                        displayCurrency,
+                      )}
                     </span>
                   </div>
                   {tradeAction === "convert" && (
@@ -7520,7 +8979,7 @@ export default function CoinMasterApp() {
                       </span>
                       <span className="font-mono text-zinc-200">
                         {formatCurrency(
-                          selectedDestinationAssetPrice,
+                          usableDestinationAssetPrice,
                           displayCurrency,
                         )}
                       </span>
@@ -7573,7 +9032,204 @@ export default function CoinMasterApp() {
             </section>
           )}
 
-          {activeTab === "bot" && (
+          {activeTab === "converter" && (
+            <section className="mx-auto max-w-3xl space-y-6">
+              <div>
+                <h1 className="text-xl font-bold">{tx("Converter")}</h1>
+                <p className="mt-1 text-xs text-zinc-400">
+                  {tx("Convert supported assets using live reference prices. This only updates internal CoinMaster balances; it does not send assets on a blockchain.")}
+                </p>
+              </div>
+
+              <div className="space-y-5 rounded-2xl border border-zinc-800 bg-[#12141a] p-5 sm:p-6">
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <label className="space-y-1 text-xs text-zinc-400">
+                    <span>{tx("From asset")}</span>
+                    <select
+                      value={converterFromAsset}
+                      disabled={converterSubmitting}
+                      onChange={(event) => {
+                        setConverterFromAsset(event.target.value);
+                        setConverterQuote(null);
+                        setConverterQuoteError("");
+                        setConverterConfirmationOpen(false);
+                        setConverterQuoteLoading(false);
+                        setConverterMessage("");
+                        if (event.target.value === converterToAsset) {
+                          const nextAsset = CONVERTER_ASSETS.find(
+                            (asset) => asset.symbol !== event.target.value,
+                          );
+                          if (nextAsset) setConverterToAsset(nextAsset.symbol);
+                        }
+                      }}
+                      className="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2.5 text-sm text-white disabled:opacity-50"
+                    >
+                      {CONVERTER_ASSETS.map((asset) => (
+                        <option key={asset.symbol} value={asset.symbol}>
+                          {asset.name} ({asset.symbol})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="space-y-1 text-xs text-zinc-400">
+                    <span>{tx("To asset")}</span>
+                    <select
+                      value={converterToAsset}
+                      disabled={converterSubmitting}
+                      onChange={(event) => {
+                        setConverterToAsset(event.target.value);
+                        setConverterQuote(null);
+                        setConverterQuoteError("");
+                        setConverterConfirmationOpen(false);
+                        setConverterQuoteLoading(false);
+                        setConverterMessage("");
+                      }}
+                      className="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2.5 text-sm text-white disabled:opacity-50"
+                    >
+                      {CONVERTER_ASSETS.filter(
+                        (asset) => asset.symbol !== converterFromAsset,
+                      ).map((asset) => (
+                        <option key={asset.symbol} value={asset.symbol}>
+                          {asset.name} ({asset.symbol})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                <label className="block space-y-1 text-xs text-zinc-400">
+                  <span>{tx("Amount to convert")} · {converterFromAsset}</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    inputMode="decimal"
+                    value={converterAmount}
+                    disabled={converterSubmitting}
+                    onChange={(event) => {
+                      setConverterAmount(event.target.value);
+                      setConverterQuote(null);
+                      setConverterQuoteError("");
+                      setConverterConfirmationOpen(false);
+                      setConverterQuoteLoading(false);
+                      setConverterMessage("");
+                    }}
+                    placeholder="0.00"
+                    className="w-full rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-3 font-mono text-sm text-white disabled:opacity-50"
+                  />
+                </label>
+
+                {converterQuoteLoading && (
+                  <p className="text-xs text-zinc-400" role="status">
+                    {tx("Refreshing live conversion quote…")}
+                  </p>
+                )}
+                {converterQuote && (
+                  <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-950/70 p-4">
+                    <div className="flex items-center justify-between gap-4 text-xs">
+                      <span className="text-zinc-400">{tx("Estimated receive")}</span>
+                      <span className="font-mono font-semibold text-white">
+                        {formatAssetAmount(converterQuote.netAmount)} {converterToAsset}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-4 text-xs">
+                      <span className="text-zinc-400">{tx("Estimated fee")} (0.25%)</span>
+                      <span className="font-mono text-zinc-200">
+                        {formatAssetAmount(converterQuote.feeAmount)} {converterToAsset}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-4 border-t border-zinc-800 pt-3 text-xs">
+                      <span className="text-zinc-400">
+                        1 {converterFromAsset} = {formatAssetAmount(converterQuote.rate)} {converterToAsset}
+                      </span>
+                      <span className="text-zinc-500">
+                        {tx("Quote updated")} {formatDateTime(converterQuote.updatedAt)}
+                      </span>
+                    </div>
+                  </div>
+                )}
+                {converterQuoteError && (
+                  <p className="text-xs text-amber-300" role="alert">
+                    {converterQuoteError}
+                  </p>
+                )}
+                {converterMessage && (
+                  <p className="text-xs text-emerald-300" role="status">
+                    {converterMessage}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={
+                      !converterQuote ||
+                      converterQuoteLoading ||
+                      converterSubmitting ||
+                      Number(converterAmount) <= 0
+                    }
+                    onClick={() => setConverterConfirmationOpen(true)}
+                    className="rounded-lg bg-emerald-500 px-4 py-2.5 text-xs font-semibold text-zinc-950 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {tx("Review conversion")}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={converterQuoteLoading || converterSubmitting}
+                    onClick={() => {
+                      setConverterQuote(null);
+                      setConverterQuoteError("");
+                      setConverterQuoteRefreshKey((key) => key + 1);
+                    }}
+                    className="rounded-lg border border-zinc-700 px-4 py-2.5 text-xs text-zinc-300 disabled:opacity-50"
+                  >
+                    {tx("Refresh quote")}
+                  </button>
+                </div>
+
+                {converterConfirmationOpen && converterQuote && (
+                  <div
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="converter-confirmation-title"
+                    className="space-y-4 rounded-xl border border-emerald-500/40 bg-emerald-950/20 p-4"
+                  >
+                    <h2 id="converter-confirmation-title" className="font-semibold text-white">
+                      {tx("Confirm internal conversion")}
+                    </h2>
+                    <p className="text-xs leading-relaxed text-zinc-300">
+                      {formatAssetAmount(converterQuote.amount)} {converterFromAsset} →{" "}
+                      {formatAssetAmount(converterQuote.netAmount)} {converterToAsset}.{" "}
+                      {tx("The displayed fee is deducted from the converted amount.")}
+                    </p>
+                    <p className="text-[11px] text-zinc-500">
+                      {tx("This action updates internal balances and transaction records only. No external transfer will occur.")}
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={converterSubmitting}
+                        onClick={handleConverterSubmit}
+                        className="rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 disabled:opacity-50"
+                      >
+                        {converterSubmitting ? tx("Converting…") : tx("Confirm conversion")}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={converterSubmitting}
+                        onClick={() => setConverterConfirmationOpen(false)}
+                        className="rounded-lg border border-zinc-700 px-4 py-2 text-xs text-zinc-300 disabled:opacity-50"
+                      >
+                        {tx("Cancel")}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+
+          {activeTab === "bot-trading" && (
             <section className="mx-auto max-w-7xl space-y-6">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
@@ -7792,7 +9448,7 @@ export default function CoinMasterApp() {
             </section>
           )}
 
-          {activeTab === "transaction-history" && (
+          {activeTab === "transactions" && (
             <section className="mx-auto max-w-7xl space-y-6">
               <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
                 <div>
@@ -7842,8 +9498,21 @@ export default function CoinMasterApp() {
                       ? tx("Refreshing…")
                       : tx("Refresh history")}
                   </button>
+                  <button
+                    type="button"
+                    onClick={handleExportTransactionsCsv}
+                    disabled={transactions.length === 0}
+                    className="rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-300 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {tx("Export loaded CSV")}
+                  </button>
                 </div>
               </div>
+              {csvExportError && (
+                <p className="text-xs text-rose-300" role="alert">
+                  {tx(csvExportError)}
+                </p>
+              )}
 
               {transactionsError ? (
                 <div
@@ -8119,6 +9788,56 @@ export default function CoinMasterApp() {
                                         </div>
                                       </>
                                     )}
+                                  {transaction.type === "conversion" && (
+                                    <>
+                                      <div>
+                                        <p className="text-zinc-500">
+                                          {tx("Converted from")}
+                                        </p>
+                                        <p className="mt-1 font-mono text-zinc-200">
+                                          {formatAssetAmount(transaction.from_amount)}{" "}
+                                          {transaction.from_asset}
+                                        </p>
+                                      </div>
+                                      {Number.isFinite(
+                                        Number(transaction.gross_amount),
+                                      ) &&
+                                        Number.isFinite(
+                                          Number(transaction.fee_amount),
+                                        ) && (
+                                          <>
+                                            <div>
+                                              <p className="text-zinc-500">
+                                                {tx("Conversion fee")}
+                                              </p>
+                                              <p className="mt-1 font-mono text-zinc-200">
+                                                {formatAssetAmount(transaction.fee_amount)}{" "}
+                                                {transaction.currency}
+                                              </p>
+                                            </div>
+                                            <div>
+                                              <p className="text-zinc-500">
+                                                {tx("Gross converted amount")}
+                                              </p>
+                                              <p className="mt-1 font-mono text-zinc-200">
+                                                {formatAssetAmount(transaction.gross_amount)}{" "}
+                                                {transaction.currency}
+                                              </p>
+                                            </div>
+                                          </>
+                                        )}
+                                      {transaction.quote_updated_at && (
+                                        <div>
+                                          <p className="text-zinc-500">
+                                            {tx("Quote updated")}
+                                          </p>
+                                          <p className="mt-1 text-zinc-200">
+                                            {formatDateTime(transaction.quote_updated_at)}
+                                          </p>
+                                        </div>
+                                      )}
+                                    </>
+                                  )}
                                   <div>
                                     <p className="text-zinc-500">
                                       {tx("Status")}
@@ -8202,14 +9921,66 @@ export default function CoinMasterApp() {
 
           {activeTab === "portfolio" && (
             <section className="mx-auto max-w-7xl space-y-6">
-              <div>
-                <h1 className="text-xl font-bold">{tx("Portfolio")}</h1>
-                <p className="mt-1 text-xs text-zinc-400">
-                  {tx(
-                    "Your wallet holdings valued using public CoinGecko prices.",
-                  )}
-                </p>
+              <div className="flex flex-wrap items-end justify-between gap-3">
+                <div>
+                  <h1 className="text-xl font-bold">{tx("Portfolio")}</h1>
+                  <p className="mt-1 text-xs text-zinc-400">
+                    {tx(
+                      "Live holdings with USD cost basis, P&L, and daily portfolio snapshots.",
+                    )}
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPortfolioRefreshKey((key) => key + 1)}
+                    disabled={portfolioLoading}
+                    className="rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-300 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {portfolioLoading ? tx("Refreshing…") : tx("Refresh")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportPortfolioCsv}
+                    disabled={pricedPortfolioAssets.length === 0}
+                    className="rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-300 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {tx("Export portfolio CSV")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportPortfolioHistoryCsv}
+                    disabled={!portfolioData?.history?.length}
+                    className="rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-300 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {tx("Export performance CSV")}
+                  </button>
+                </div>
               </div>
+              {portfolioUpdatedAt && (
+                <p className="text-[10px] text-zinc-500" role="status">
+                  {tx("Portfolio prices updated")}{" "}
+                  {formatDateTime(portfolioUpdatedAt)}
+                  {portfolioStale
+                    ? ` · ${tx("Prices may be outdated; P&L is not refreshed.")}`
+                    : ""}
+                </p>
+              )}
+              {portfolioError && (
+                <p className="text-xs text-rose-300" role="alert">
+                  {tx(portfolioError)}
+                </p>
+              )}
+              {portfolioBasisMessage && (
+                <p className="text-xs text-emerald-300" role="status">
+                  {tx(portfolioBasisMessage)}
+                </p>
+              )}
+              {csvExportError && (
+                <p className="text-xs text-rose-300" role="alert">
+                  {tx(csvExportError)}
+                </p>
+              )}
               <div className="grid gap-4 sm:grid-cols-2">
                 <div className="rounded-2xl border border-zinc-800 bg-[#12141a] p-5">
                   <p className="text-xs text-zinc-500">
@@ -8240,6 +10011,92 @@ export default function CoinMasterApp() {
                   </p>
                 </div>
               </div>
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                {[
+                  [
+                    "Cost basis (USD)",
+                    portfolioData?.cost_basis_usd,
+                  ],
+                  [
+                    "Unrealized P&L (USD)",
+                    portfolioData?.unrealized_pnl_usd,
+                  ],
+                  [
+                    "Realized P&L (USD)",
+                    portfolioData?.realized_pnl_usd,
+                  ],
+                ].map(([label, amount]) => (
+                  <div
+                    key={label}
+                    className="rounded-2xl border border-zinc-800 bg-[#12141a] p-5"
+                  >
+                    <p className="text-xs text-zinc-500">{tx(label)}</p>
+                    <p className="mt-2 text-xl font-bold">
+                      {amount == null
+                        ? tx("Unavailable until cost basis is complete.")
+                        : formatCurrency(Number(amount), "USD")}
+                    </p>
+                  </div>
+                ))}
+              </div>
+              {portfolioData && (
+                <div className="rounded-2xl border border-zinc-800 bg-[#12141a] p-5">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h2 className="font-semibold">
+                        {tx("Portfolio performance")}
+                      </h2>
+                      <p className="mt-1 text-[10px] text-zinc-500">
+                        {tx("Daily USD snapshots; new snapshots are captured at most once every 23 hours.")}
+                      </p>
+                    </div>
+                    {portfolioData.snapshot_at && (
+                      <p className="text-[10px] text-zinc-500">
+                        {tx("Snapshot checked")}{" "}
+                        {formatDateTime(portfolioData.snapshot_at)}
+                      </p>
+                    )}
+                  </div>
+                  {portfolioHistory.length > 1 ? (
+                    <div className="mt-4 h-40 rounded-xl border border-zinc-800 bg-zinc-950/60 p-2">
+                      <svg
+                        viewBox="0 0 600 120"
+                        role="img"
+                        aria-label={tx("Daily portfolio value performance in USD")}
+                        className="h-full w-full"
+                        preserveAspectRatio="none"
+                      >
+                        <polyline
+                          points={portfolioHistoryPolyline}
+                          fill="none"
+                          stroke="#60a5fa"
+                          strokeWidth="2"
+                          vectorEffect="non-scaling-stroke"
+                        />
+                      </svg>
+                    </div>
+                  ) : (
+                    <p className="mt-4 text-xs text-zinc-500">
+                      {tx("Performance history will appear after at least two daily snapshots.")}
+                    </p>
+                  )}
+                  {!portfolioData.pricing_complete && (
+                    <p className="mt-3 text-xs text-amber-300">
+                      {tx("Some holdings are missing fresh prices; this snapshot is incomplete.")}
+                    </p>
+                  )}
+                  {!portfolioData.basis_complete && (
+                    <p className="mt-2 text-xs text-amber-300">
+                      {tx("Set a cost basis for each holding to calculate complete unrealized P&L.")}
+                    </p>
+                  )}
+                  {!portfolioData.realized_basis_complete && (
+                    <p className="mt-2 text-xs text-amber-300">
+                      {tx("Some prior conversions have unknown basis, so total realized P&L is incomplete.")}
+                    </p>
+                  )}
+                </div>
+              )}
               {walletError && (
                 <p className="text-xs text-rose-300" role="alert">
                   {tx(walletError)}
@@ -8255,7 +10112,7 @@ export default function CoinMasterApp() {
                 </div>
               ) : (
                 <div className="overflow-x-auto rounded-2xl border border-zinc-800 bg-[#12141a]">
-                  <table className="w-full min-w-[640px] text-left text-xs">
+                  <table className="w-full min-w-[1040px] text-left text-xs">
                     <thead className="text-zinc-500">
                       <tr className="border-b border-zinc-800">
                         <th className="px-4 py-3 font-medium">{tx("Asset")}</th>
@@ -8271,16 +10128,26 @@ export default function CoinMasterApp() {
                         <th className="px-4 py-3 text-right font-medium">
                           {tx("Allocation")}
                         </th>
+                        <th className="px-4 py-3 text-right font-medium">
+                          {tx("Cost basis USD")}
+                        </th>
+                        <th className="px-4 py-3 text-right font-medium">
+                          {tx("Unrealized P&L USD")}
+                        </th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-zinc-800/70">
-                      {pricedPortfolioAssets.map((asset) => (
+                      {pricedPortfolioAssets.map((asset) => {
+                        const accounting = portfolioData?.holdings?.find(
+                          (holding) => holding.asset === asset.asset,
+                        );
+                        return (
                         <tr key={asset.asset}>
                           <td className="px-4 py-4 font-semibold">
                             {asset.asset}
                           </td>
                           <td className="px-4 py-4 text-right font-mono">
-                            {formatFinancialAmount(asset.balance)}
+                            {formatAssetAmount(asset.balance)}
                           </td>
                           <td className="px-4 py-4 text-right font-mono text-zinc-300">
                             {Number.isFinite(asset.price)
@@ -8300,8 +10167,62 @@ export default function CoinMasterApp() {
                                   maximumFractionDigits: 2,
                                 })}%`}
                           </td>
+                          <td className="px-4 py-4 text-right">
+                            <p className="font-mono text-zinc-200">
+                              {accounting?.basis_known
+                                ? formatCurrency(
+                                    Number(accounting.cost_basis_usd || 0),
+                                    "USD",
+                                  )
+                                : tx("Not set / needs review")}
+                            </p>
+                            <form
+                              onSubmit={(event) =>
+                                handlePortfolioBasisSubmit(event, asset.asset)
+                              }
+                              className="mt-2 flex items-center justify-end gap-2"
+                            >
+                              <input
+                                type="number"
+                                min="0"
+                                step="any"
+                                value={portfolioBasisDrafts[asset.asset] || ""}
+                                onChange={(event) =>
+                                  setPortfolioBasisDrafts((drafts) => ({
+                                    ...drafts,
+                                    [asset.asset]: event.target.value,
+                                  }))
+                                }
+                                placeholder={tx("Total USD basis")}
+                                aria-label={`${tx("Total USD cost basis for")} ${asset.asset}`}
+                                disabled={portfolioBasisSavingAsset === asset.asset}
+                                className="w-32 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-right text-[10px] text-white"
+                              />
+                              <button
+                                type="submit"
+                                disabled={
+                                  !portfolioBasisDrafts[asset.asset] ||
+                                  portfolioBasisSavingAsset === asset.asset
+                                }
+                                className="rounded border border-zinc-700 px-2 py-1 text-[10px] text-zinc-300 disabled:opacity-50"
+                              >
+                                {portfolioBasisSavingAsset === asset.asset
+                                  ? tx("Saving…")
+                                  : tx("Set")}
+                              </button>
+                            </form>
+                          </td>
+                          <td className="px-4 py-4 text-right font-mono">
+                            {accounting?.unrealized_pnl_usd == null
+                              ? tx("Unavailable")
+                              : formatCurrency(
+                                  Number(accounting.unrealized_pnl_usd),
+                                  "USD",
+                                )}
+                          </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -8309,15 +10230,17 @@ export default function CoinMasterApp() {
             </section>
           )}
 
-          {activeTab === "watchlist" && (
+          {["watchlist", "market-alerts"].includes(activeTab) && (
             <section className="mx-auto max-w-7xl space-y-6">
               <div>
                 <h1 className="text-xl font-bold">
-                  {tx("Watchlist & Price Alerts")}
+                  {tx(activeTab === "watchlist" ? "Watchlist" : "Market Alerts")}
                 </h1>
                 <p className="mt-1 text-xs text-zinc-400">
                   {tx(
-                    "Follow public prices and create thresholds checked while you are signed in.",
+                    activeTab === "watchlist"
+                      ? "Follow public cryptocurrency prices."
+                      : "Create price thresholds and control how alerts are delivered.",
                   )}
                 </p>
               </div>
@@ -8363,10 +10286,11 @@ export default function CoinMasterApp() {
                 </p>
               )}
 
-              <div className="rounded-2xl border border-zinc-800 bg-[#12141a] p-5">
+              {activeTab === "watchlist" && (
+                <div className="rounded-2xl border border-zinc-800 bg-[#12141a] p-5">
                 <h2 className="font-semibold">{tx("Assets")}</h2>
                 <div className="mt-4 flex flex-wrap gap-2">
-                  {PRICED_CRYPTO_ASSETS.map((asset) => {
+                  {WATCHLIST_ASSETS.map((asset) => {
                     const isWatched = watchlistSymbols.includes(asset.symbol);
                     return (
                       <button
@@ -8419,7 +10343,7 @@ export default function CoinMasterApp() {
                       </thead>
                       <tbody className="divide-y divide-zinc-800/70">
                         {watchlistSymbols.map((symbol) => {
-                          const asset = PRICED_CRYPTO_ASSETS.find(
+                          const asset = WATCHLIST_ASSETS.find(
                             (candidate) => candidate.symbol === symbol,
                           );
                           const quote =
@@ -8470,13 +10394,15 @@ export default function CoinMasterApp() {
                     </table>
                   </div>
                 ) : null}
-              </div>
+                </div>
+              )}
 
-              <div className="rounded-2xl border border-zinc-800 bg-[#12141a] p-5">
+              {activeTab === "market-alerts" && (
+                <div className="rounded-2xl border border-zinc-800 bg-[#12141a] p-5">
                 <h2 className="font-semibold">{tx("Create a price alert")}</h2>
                 <form
                   onSubmit={handlePriceAlertSubmit}
-                  className="mt-4 grid gap-3 sm:grid-cols-[1fr_1fr_1.5fr_auto] sm:items-end"
+                  className="mt-4 grid gap-3 sm:grid-cols-[1fr_1fr_1.5fr_1fr_auto] sm:items-end"
                 >
                   <div>
                     <label
@@ -8500,7 +10426,13 @@ export default function CoinMasterApp() {
                       }
                       className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2.5 text-xs text-white"
                     >
-                      {PRICED_CRYPTO_ASSETS.map((asset) => (
+                      {WATCHLIST_ASSETS
+                        .filter(
+                          (asset) =>
+                            asset.symbol !== "PRY" ||
+                            displayCurrency === "USD",
+                        )
+                        .map((asset) => (
                         <option key={asset.id} value={asset.symbol}>
                           {asset.symbol}
                         </option>
@@ -8566,6 +10498,22 @@ export default function CoinMasterApp() {
                       className="mt-1 w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2.5 text-xs font-mono text-white"
                     />
                   </div>
+                  <label className="flex items-center gap-2 text-xs text-zinc-300">
+                    <input
+                      type="checkbox"
+                      checked={alertSendPush}
+                      onChange={(event) =>
+                        setAlertSendPush(event.target.checked)
+                      }
+                      disabled={
+                        pushSubscriptionCount === 0 ||
+                        pushSubscriptionLoading ||
+                        pushSubscriptionSaving
+                      }
+                      className="accent-blue-500"
+                    />
+                    {tx("Send background push")}
+                  </label>
                   <button
                     type="submit"
                     disabled={
@@ -8580,6 +10528,43 @@ export default function CoinMasterApp() {
                     {tx("Add alert")}
                   </button>
                 </form>
+                <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-950/40 p-3">
+                  <div>
+                    <p className="text-xs font-medium text-zinc-200">
+                      {tx("Background push delivery")}
+                    </p>
+                    <p className="mt-1 text-[10px] text-zinc-500">
+                      {pushSubscriptionCount > 0
+                        ? `${pushSubscriptionCount} ${tx(pushSubscriptionCount === 1 ? "device is connected." : "devices are connected.")}`
+                        : tx("No devices are connected.")}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={
+                      pushThisDeviceEnabled
+                        ? handleDisableMarketAlertPush
+                        : handleEnableMarketAlertPush
+                    }
+                    disabled={
+                      !user?.id ||
+                      pushSubscriptionLoading ||
+                      pushSubscriptionSaving
+                    }
+                    className="rounded-lg border border-zinc-700 px-3 py-2 text-[10px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                  >
+                    {pushSubscriptionSaving
+                      ? tx("Saving…")
+                      : pushThisDeviceEnabled
+                        ? tx("Disable on this device")
+                        : tx("Enable on this device")}
+                  </button>
+                </div>
+                {pushSubscriptionError && (
+                  <p className="mt-3 text-xs text-amber-300" role="alert">
+                    {tx(pushSubscriptionError)}
+                  </p>
+                )}
                 {priceCurrencyCodes.length > 0 &&
                   !priceCurrencyCodes.includes(displayCurrency) && (
                     <p className="mt-3 text-xs text-amber-300" role="status">
@@ -8622,6 +10607,31 @@ export default function CoinMasterApp() {
                                   "Waiting for a matching public price update",
                                 )}
                           </p>
+                          <label className="mt-2 flex items-center gap-2 text-[10px] text-zinc-500">
+                            <input
+                              type="checkbox"
+                              checked={alert.pushEnabled === true}
+                              onChange={(event) =>
+                                togglePriceAlertPush(
+                                  alert.id,
+                                  event.target.checked,
+                                )
+                              }
+                              disabled={
+                                watchlistSaving ||
+                                Boolean(watchlistError) ||
+                                (pushSubscriptionCount === 0 &&
+                                  alert.pushEnabled !== true)
+                              }
+                              className="accent-blue-500"
+                            />
+                            {tx("Send a push notification when triggered")}
+                          </label>
+                          {alert.pushEnabled && pushSubscriptionCount === 0 && (
+                            <p className="mt-1 text-[10px] text-amber-300">
+                              {tx("Connect a device to receive push delivery.")}
+                            </p>
+                          )}
                         </div>
                         <button
                           type="button"
@@ -8644,10 +10654,10 @@ export default function CoinMasterApp() {
                 <p className="mt-4 text-[10px] leading-5 text-zinc-500">
                   {watchlistUsingBrowserFallback
                     ? tx(
-                        "Account sync is unavailable; browser-saved preferences have not been changed. Alerts are checked only when this app receives a price update while open.",
+                        "Account sync is unavailable; browser-saved preferences have not been changed. Background delivery requires account storage and a configured scheduler.",
                       )
                     : tx(
-                        "Watchlist and alert settings are saved to your account in Supabase and available across devices. Alerts are checked when this app receives a price update while open; they do not send background or email notifications.",
+                        "Alert thresholds are evaluated by the scheduled server worker, so push alerts can arrive while the app is closed. Push delivery also requires a connected device and configured VAPID keys and scheduler.",
                       )}
                 </p>
                 {watchlistSaving && (
@@ -8671,48 +10681,7 @@ export default function CoinMasterApp() {
                   </p>
                 )}
               </div>
-            </section>
-          )}
-
-          {["investments", "mining"].includes(activeTab) && (
-            <section className="mx-auto max-w-4xl space-y-6">
-              <div>
-                <h1 className="text-xl font-bold">
-                  {
-                    {
-                      investments: "Investments",
-                      mining: "Mining",
-                    }[activeTab]
-                  }
-                </h1>
-                <p className="mt-1 text-xs text-zinc-400">
-                  {tx("Feature status and requirements")}
-                </p>
-              </div>
-              <div className="rounded-2xl border border-zinc-800 bg-[#12141a] p-6 sm:p-8">
-                <div className="flex items-start gap-4">
-                  <div className="rounded-xl border border-amber-500/20 bg-amber-500/10 p-3 text-amber-300">
-                    <ShieldAlert className="h-5 w-5" />
-                  </div>
-                  <div className="space-y-3">
-                    <h2 className="font-semibold">
-                      {tx("Section information")}
-                    </h2>
-                    <p className="text-sm leading-6 text-zinc-400">
-                      {tx(
-                        "Contact Support for information about this section.",
-                      )}
-                    </p>
-                  </div>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => navigateToTab("support")}
-                className="rounded-lg border border-zinc-700 px-4 py-2 text-xs text-zinc-300 hover:bg-zinc-800"
-              >
-                {tx("View support information")}
-              </button>
+              )}
             </section>
           )}
 

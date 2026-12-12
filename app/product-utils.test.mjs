@@ -3,6 +3,8 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import {
   buildSignupMetadata,
+  calculateRelativeStrengthIndex,
+  calculateSimpleMovingAverage,
   buildTransactionCursorFilter,
   createPlanSelectionStore,
   filterTransactionsByType,
@@ -52,6 +54,27 @@ const {
 } = await import(
   `data:text/javascript;base64,${Buffer.from(translationSource).toString('base64')}`
 );
+
+test('moving average and RSI return bounded indicators for complete price series', () => {
+  assert.deepEqual(calculateSimpleMovingAverage([1, 2, 3, 4], 3), [
+    null,
+    null,
+    2,
+    3,
+  ]);
+  assert.deepEqual(calculateRelativeStrengthIndex([1, 2, 3, 2, 1], 2), [
+    null,
+    null,
+    100,
+    50,
+    25,
+  ]);
+  assert.deepEqual(calculateRelativeStrengthIndex([5, 5, 5], 2), [
+    null,
+    null,
+    50,
+  ]);
+});
 
 test('plan selection persists, validates, and reaches signup metadata without billing', () => {
   const savedValues = new Map();

@@ -381,13 +381,16 @@ SQL
 
 docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
   -U postgres -d postgres \
-  < supabase/migrations/20261210100000_subscription_registration_preferences.sql
+  < supabase/migrations/20261211222658_subscription_registration_preferences.sql
 docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
   -U postgres -d postgres \
   < supabase/tests/subscription_preferences_local_assertions.sql
 docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
   -U postgres -d postgres \
-  < supabase/migrations/20261210120000_internal_automated_trading_engine.sql
+  < supabase/migrations/20261211222826_internal_automated_trading_engine.sql
+docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
+  -U postgres -d postgres \
+  < supabase/migrations/20261211222931_enable_subscription_action_events_rls.sql
 docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 \
   -U postgres -d postgres \
   < supabase/tests/bot_engine_local_assertions.sql

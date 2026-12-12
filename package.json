@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --test app/product-utils.test.mjs app/bot-strategy.test.mjs"
+    "test": "node --test app/product-utils.test.mjs app/bot-strategy.test.mjs app/market-data-cache.test.mjs app/news-feed.test.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.117.3",
@@ -15,7 +15,8 @@
     "lucide-react": "^1.57.0",
     "next": "16.4.5",
     "react": "19.3.0",
-    "react-dom": "19.3.0"
+    "react-dom": "19.3.0",
+    "web-push": "^4.0.0"
   },
   "devDependencies": {
     "@tailwindcss/turbopack": "^4",

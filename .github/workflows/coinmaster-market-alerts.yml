@@ -1,0 +1,64 @@
+name: CoinMaster background price alerts
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coinmaster-market-alerts
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.COINMASTER_ALERT_DISPATCH_ENABLED == 'true' }}
+    name: Evaluate and deliver opted-in alerts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validate deployment secrets
+        shell: bash
+        env:
+          APP_ORIGIN: ${{ secrets.COINMASTER_ENGINE_URL }}
+          DISPATCH_SECRET: ${{ secrets.COINMASTER_ALERT_DISPATCH_SECRET }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${APP_ORIGIN}" || -z "${DISPATCH_SECRET}" ]]; then
+            echo "::error::Set COINMASTER_ENGINE_URL and COINMASTER_ALERT_DISPATCH_SECRET in GitHub Actions Secrets."
+            exit 1
+          fi
+          if [[ ! "${APP_ORIGIN}" =~ ^https://[^/]+/?$ ]]; then
+            echo "::error::COINMASTER_ENGINE_URL must be an HTTPS deployment origin without a path."
+            exit 1
+          fi
+          echo "::add-mask::${DISPATCH_SECRET}"
+          echo "Deployment URL and alert dispatch secret are configured."
+
+      - name: Dispatch market alerts
+        shell: bash
+        env:
+          APP_ORIGIN: ${{ secrets.COINMASTER_ENGINE_URL }}
+          DISPATCH_SECRET: ${{ secrets.COINMASTER_ALERT_DISPATCH_SECRET }}
+        run: |
+          set -euo pipefail
+
+          echo "::add-mask::${DISPATCH_SECRET}"
+          response="$(
+            curl --fail-with-body --silent --show-error \
+              --max-time 90 --retry 1 --retry-all-errors --retry-delay 5 \
+              --request POST \
+              --header "x-market-alert-dispatch-secret: ${DISPATCH_SECRET}" \
+              --header "content-type: application/json" \
+              --data '{}' \
+              "${APP_ORIGIN}/api/alerts/dispatch"
+          )"
+
+          if ! jq -e '.success == true' >/dev/null <<<"${response}"; then
+            echo "::error::Alert dispatcher returned an unexpected response."
+            exit 1
+          fi
+          jq -r '"Dispatch succeeded; alerts triggered: \(.triggeredCount), snapshots captured: \(.snapshotUserCount), pushes delivered: \(.delivered), pushes failed: \(.failed)."' <<<"${response}"
