@@ -47,6 +47,72 @@ export const getDepositAssetPrecision = (asset, network) =>
     ? DEPOSIT_PAIR_PRECISIONS[`${asset}|${network}`]
     : null;
 
+export const getDeviceActivityLabel = ({
+  model,
+  mobile,
+  platform,
+} = {}) => {
+  const normalizedModel =
+    typeof model === 'string' ? model.trim().replace(/\s+/g, ' ') : '';
+  if (
+    normalizedModel &&
+    !/[\u0000-\u001f\u007f]/.test(normalizedModel)
+  ) {
+    return normalizedModel.slice(0, 80);
+  }
+  if (platform === 'iPhone' || platform === 'iPad') return platform;
+  if (mobile === true) return 'Mobile device';
+  if (mobile === false) return 'Desktop device';
+  return 'Unknown device';
+};
+
+export const getConfiguredDepositWallets = (destinations) => {
+  if (!Array.isArray(destinations)) {
+    throw new TypeError('Configured deposit wallets must be an array.');
+  }
+
+  const wallets = new Map();
+  for (const destination of destinations) {
+    if (!destination || typeof destination !== 'object') {
+      throw new TypeError('A configured deposit wallet is invalid.');
+    }
+
+    const { asset, network, address } = destination;
+    if (!SUPPORTED_ASSET_NETWORKS[asset]?.includes(network)) continue;
+    if (
+      typeof address !== 'string' ||
+      !address.length ||
+      address.trim() !== address ||
+      address.endsWith('*****')
+    ) {
+      throw new Error('A configured deposit wallet address is invalid.');
+    }
+
+    const key = `${asset}|${network}`;
+    const existing = wallets.get(key);
+    if (existing && existing.address !== address) {
+      throw new Error('Multiple deposit wallets are configured for one network.');
+    }
+    if (!existing) wallets.set(key, { asset, network, address });
+  }
+
+  return [...wallets.values()];
+};
+
+export const copyAddressToClipboard = async (
+  address,
+  clipboard = globalThis.navigator?.clipboard
+) => {
+  if (typeof address !== 'string' || !address.length) {
+    throw new TypeError('A wallet address is required.');
+  }
+  if (typeof clipboard?.writeText !== 'function') {
+    throw new Error('Clipboard access is unavailable.');
+  }
+
+  await clipboard.writeText(address);
+};
+
 export const normalizePlanKey = (value) =>
   value === 'active'
     ? 'pro'

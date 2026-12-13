@@ -19,6 +19,9 @@ import {
   convertAmountDenomination,
   getDisplayDepositFeeDetails,
   getDepositAssetPrecision,
+  getDeviceActivityLabel,
+  getConfiguredDepositWallets,
+  copyAddressToClipboard,
   normalizeDisplayAmountInput,
   formatSupabaseError,
   clearPasswordRecoveryCallbackFromUrl,
@@ -273,6 +276,64 @@ test('deposit pair support and precision match the active network set', () => {
   assert.equal(getDepositAssetPrecision('USDC', 'Solana'), null);
 });
 
+test('device activity labels use available model or coarse device hints', () => {
+  assert.equal(getDeviceActivityLabel({ model: 'iPhone 12' }), 'iPhone 12');
+  assert.equal(getDeviceActivityLabel({ platform: 'iPhone' }), 'iPhone');
+  assert.equal(getDeviceActivityLabel({ mobile: true }), 'Mobile device');
+  assert.equal(getDeviceActivityLabel({ mobile: false }), 'Desktop device');
+  assert.equal(getDeviceActivityLabel(), 'Unknown device');
+  assert.equal(
+    getDeviceActivityLabel({ model: ' \n ', mobile: undefined }),
+    'Unknown device',
+  );
+  assert.equal(getDeviceActivityLabel({ model: 'x'.repeat(100) }).length, 80);
+});
+
+test('subscription wallet options reuse configured supported deposit destinations', () => {
+  const wallets = getConfiguredDepositWallets([
+    {
+      asset: 'BTC',
+      network: 'Bitcoin',
+      address: 'bc1qconfigureddepositaddress',
+    },
+    {
+      asset: 'PRY',
+      network: 'CoinMaster',
+      address: 'pry-address-is-not-a-deposit-wallet',
+    },
+  ]);
+
+  assert.deepEqual(wallets, [
+    {
+      asset: 'BTC',
+      network: 'Bitcoin',
+      address: 'bc1qconfigureddepositaddress',
+    },
+  ]);
+  assert.throws(
+    () => getConfiguredDepositWallets({}),
+    /must be an array/
+  );
+});
+
+test('address copying preserves the exact configured value and reports clipboard failures', async () => {
+  const address = '  exact-wallet-address  ';
+  const copied = [];
+  await copyAddressToClipboard(address, {
+    writeText: async (value) => copied.push(value),
+  });
+  assert.deepEqual(copied, [address]);
+  await assert.rejects(
+    copyAddressToClipboard(address, {
+      writeText: async () => {
+        throw new Error('permission denied');
+      },
+    }),
+    /permission denied/
+  );
+  await assert.rejects(copyAddressToClipboard('', { writeText: async () => {} }));
+});
+
 test('withdrawals keep the full requested amount with no processing fee', () => {
   for (const amount of ['100', '200', '500', '1.05']) {
     assert.deepEqual(getWithdrawalFeeDetails(amount), {
@@ -481,6 +542,46 @@ test('new product strings are translated consistently in all five languages', ()
     'Net amount after fees',
     'CoinMaster processing fee (7%)',
     'Net deposit amount',
+    'Copy Address',
+    'Could not copy address. Copy it manually.',
+    'Done',
+    'Cryptocurrency',
+    'No configured cryptocurrency wallets are available.',
+    'Could not load configured cryptocurrency wallets. Please try again.',
+    'Select a configured cryptocurrency wallet.',
+    'Plan change pending review. Your plan will activate once approved.',
+    'Crypto transfer',
+    'Convert supported assets at live reference prices. Your CoinMaster balances and transaction history will be updated.',
+    'Confirm conversion',
+    'Your balances and transaction records will be updated. No external transfer will occur.',
+    'Server-authorized positions using approved virtual trading capital',
+    'Proposed starting rules are configurable but have not been backtested or enabled for autonomous operation. No external exchange or real-money order is connected.',
+    'No open positions',
+    'Withdrawal requests are reviewed by an administrator. The requested amount is reserved until an administrator approves or declines the request.',
+    'Device Activity',
+    'Device ID',
+    'Device',
+    'Login status',
+    'First visit',
+    'Last visit',
+    'Last activity',
+    'Total visits',
+    'Total devices',
+    'Visit history',
+    'View visit history',
+    'Hide visit history',
+    'Unknown device',
+    'Mobile device',
+    'Desktop device',
+    'Anonymous',
+    'Logged in',
+    'No device activity found.',
+    'No visits found.',
+    'Load more devices',
+    'Load more visits',
+    'Device activity could not be loaded.',
+    'Visit records are kept for 12 months; device records are deleted after 24 months of inactivity.',
+    'Account',
     'Deposit approved and credited.',
     'Deposit failed.',
     'Withdrawal completed.',

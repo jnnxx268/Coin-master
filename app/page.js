@@ -57,6 +57,7 @@ import {
   createPlanSelectionStore,
   buildSignupMetadata,
   buildTransactionCursorFilter,
+  copyAddressToClipboard,
   filterTransactionsByType,
   formatAssetAmount as formatAssetAmountValue,
   formatCurrency as formatCurrencyValue,
@@ -77,6 +78,8 @@ import {
   getTransactionStatusPresentation,
   convertAmountDenomination,
   getDepositAssetPrecision,
+  getDeviceActivityLabel,
+  getConfiguredDepositWallets,
   getDisplayDepositFeeDetails,
   normalizeDisplayAmountInput,
   resolveAppLocale,
@@ -111,6 +114,7 @@ const ACTIVE_TAB_STORAGE_KEY = "coinmaster.active-tab";
 const LANDING_PREFERENCES_STORAGE_KEY = "coinmaster.landing-preferences";
 const SELECTED_PLAN_STORAGE_KEY = "coinmaster.selected-plan";
 const PASSWORD_RECOVERY_STATE_STORAGE_KEY = "coinmaster.password-recovery";
+const DEVICE_ACTIVITY_STORAGE_KEY = "coinmaster.device-activity-id";
 const TRANSACTION_PAGE_SIZE = 20;
 const KNOWN_TRANSACTION_TYPES = [
   "admin_credit",
@@ -127,6 +131,33 @@ const SUPPORT_CATEGORIES = [
   "other",
 ];
 const WITHDRAWAL_NETWORKS = SUPPORTED_ASSET_NETWORKS;
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const getPersistentDeviceActivityId = () => {
+  const savedId = globalThis.localStorage.getItem(DEVICE_ACTIVITY_STORAGE_KEY);
+  if (savedId && UUID_PATTERN.test(savedId)) return savedId;
+  const deviceId = globalThis.crypto.randomUUID();
+  globalThis.localStorage.setItem(DEVICE_ACTIVITY_STORAGE_KEY, deviceId);
+  return deviceId;
+};
+
+const detectDeviceActivityLabel = async () => {
+  const deviceHints = globalThis.navigator?.userAgentData;
+  let model = "";
+  if (typeof deviceHints?.getHighEntropyValues === "function") {
+    try {
+      ({ model = "" } = await deviceHints.getHighEntropyValues(["model"]));
+    } catch (error) {
+      console.warn("Device model hint unavailable:", error);
+    }
+  }
+  return getDeviceActivityLabel({
+    model,
+    mobile: deviceHints?.mobile,
+    platform: globalThis.navigator?.platform,
+  });
+};
+
 const getDateInputToday = () => {
   const date = new Date();
   return [
@@ -541,6 +572,7 @@ const loadAccountActivity = async (userId, typeFilter = "all") => {
       .from("notifications")
       .select("id, user_id, title, message, created_at, read_at")
       .eq("user_id", userId)
+      .is("read_at", null)
       .order("created_at", { ascending: false }),
   ]);
 
@@ -788,6 +820,54 @@ const AssetAmountEntry = ({
   );
 };
 
+const AddressCopyButton = ({ address, translate }) => {
+  const [copyResult, setCopyResult] = useState(null);
+  const copyStatus =
+    copyResult?.address === address ? copyResult.status : "";
+
+  const handleCopy = async () => {
+    try {
+      await copyAddressToClipboard(address);
+      setCopyResult({ address, status: "Copied" });
+    } catch (error) {
+      console.error("Copy address error:", error);
+      setCopyResult({
+        address,
+        status: "Could not copy address. Copy it manually.",
+      });
+    }
+  };
+
+  return (
+    <span className="inline-flex flex-wrap items-center gap-2">
+      <button
+        type="button"
+        onClick={() => void handleCopy()}
+        disabled={!address}
+        className="shrink-0 rounded-lg border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        {translate("Copy Address")}
+      </button>
+      {copyStatus && (
+        <span
+          role={
+            copyStatus === "Copied"
+              ? "status"
+              : "alert"
+          }
+          className={
+            copyStatus === "Copied"
+              ? "text-xs text-emerald-300"
+              : "text-xs text-rose-300"
+          }
+        >
+          {translate(copyStatus)}
+        </span>
+      )}
+    </span>
+  );
+};
+
 export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
   // Onboarding & Auth Flow States
   // Steps: 'landing' -> 'country-lang' -> 'auth' -> 'app'
@@ -845,6 +925,10 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
   const transactionPageRequestVersionRef = useRef(0);
   const authEventVersionRef = useRef(0);
   const authMountedRef = useRef(false);
+  const deviceActivityRef = useRef(null);
+  const deviceActivityRequestVersionRef = useRef(0);
+  const deviceHistoryRequestVersionRef = useRef(0);
+  const [deviceActivitySession, setDeviceActivitySession] = useState(null);
 
   // App Navigation & UI States
   const [activeTab, setActiveTab] = useState("dashboard");
@@ -947,11 +1031,15 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
   const [accountProfileError, setAccountProfileError] = useState("");
   const [subscriptionCheckoutPlan, setSubscriptionCheckoutPlan] =
     useState(null);
-  const [subscriptionPaymentMethod, setSubscriptionPaymentMethod] =
-    useState("bank_transfer");
-  const [subscriptionPaymentReference, setSubscriptionPaymentReference] =
+  const [subscriptionPaymentOptions, setSubscriptionPaymentOptions] =
+    useState([]);
+  const [subscriptionPaymentOptionsLoading, setSubscriptionPaymentOptionsLoading] =
+    useState(false);
+  const [subscriptionPaymentOptionsError, setSubscriptionPaymentOptionsError] =
     useState("");
-  const [subscriptionPaymentName, setSubscriptionPaymentName] = useState("");
+  const [subscriptionPaymentAsset, setSubscriptionPaymentAsset] = useState("");
+  const [subscriptionPaymentNetwork, setSubscriptionPaymentNetwork] =
+    useState("");
   const [subscriptionStatus, setSubscriptionStatus] = useState(null);
   const [subscriptionLoading, setSubscriptionLoading] = useState(false);
   const [subscriptionError, setSubscriptionError] = useState("");
@@ -1053,7 +1141,7 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
   const converterRequestIdRef = useRef(null);
   const [hideChart, setHideChart] = useState(false);
 
-  // Deposits are credited by internal admins after request review.
+  // Deposits are credited by administrators after request review.
   const [depositStep, setDepositStep] = useState(1);
   const [depositAmount, setDepositAmount] = useState("");
   const [depositDisplayAmount, setDepositDisplayAmount] = useState("");
@@ -1090,6 +1178,25 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
   const [backendActionMessage, setBackendActionMessage] = useState("");
   const [backendDeclineId, setBackendDeclineId] = useState(null);
   const [backendDeclineReason, setBackendDeclineReason] = useState("");
+  const [deviceActivityDevices, setDeviceActivityDevices] = useState([]);
+  const [deviceActivityTotal, setDeviceActivityTotal] = useState(0);
+  const [deviceActivityHasMore, setDeviceActivityHasMore] = useState(false);
+  const [deviceActivityLoading, setDeviceActivityLoading] = useState(false);
+  const [deviceActivityLoadingMore, setDeviceActivityLoadingMore] =
+    useState(false);
+  const [deviceActivityError, setDeviceActivityError] = useState("");
+  const [expandedDeviceActivityId, setExpandedDeviceActivityId] =
+    useState(null);
+  const [deviceActivityVisits, setDeviceActivityVisits] = useState([]);
+  const [deviceActivityVisitsTotal, setDeviceActivityVisitsTotal] = useState(0);
+  const [deviceActivityVisitsHasMore, setDeviceActivityVisitsHasMore] =
+    useState(false);
+  const [deviceActivityVisitsLoading, setDeviceActivityVisitsLoading] =
+    useState(false);
+  const [deviceActivityVisitsLoadingMore, setDeviceActivityVisitsLoadingMore] =
+    useState(false);
+  const [deviceActivityVisitsError, setDeviceActivityVisitsError] =
+    useState("");
   const [pryConfig, setPryConfig] = useState(DEFAULT_PRY_CONFIG);
   const [pryConfigLoading, setPryConfigLoading] = useState(false);
   const [pryConfigSaving, setPryConfigSaving] = useState(false);
@@ -1106,6 +1213,116 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
   );
   const isAdmin =
     user?.app_metadata?.admin === true || user?.app_metadata?.admin === "true";
+
+  useEffect(() => {
+    let active = true;
+
+    void Promise.resolve()
+      .then(async () => {
+        if (!active) return;
+        const existing = deviceActivityRef.current;
+        const session =
+          existing || {
+            deviceId: getPersistentDeviceActivityId(),
+            visitId: globalThis.crypto.randomUUID(),
+          };
+        deviceActivityRef.current = session;
+        const deviceLabel = await detectDeviceActivityLabel();
+        if (!active) return;
+        const { error } = await requireSupabaseClient().rpc(
+          "record_device_activity_visit",
+          {
+            p_device_uuid: session.deviceId,
+            p_visit_uuid: session.visitId,
+            p_device_label: deviceLabel,
+          },
+        );
+        if (error) throw error;
+        if (active) setDeviceActivitySession(session);
+      })
+      .catch((error) => {
+        if (!active) return;
+        console.error("Device activity startup recording error:", error);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!deviceActivitySession) return undefined;
+
+    let active = true;
+    let requestInFlight = false;
+    const updateLastActivity = async () => {
+      if (
+        !active ||
+        requestInFlight ||
+        globalThis.document.visibilityState !== "visible"
+      ) {
+        return;
+      }
+      requestInFlight = true;
+      try {
+        const { error } = await requireSupabaseClient().rpc(
+          "touch_device_activity_visit",
+          {
+            p_device_uuid: deviceActivitySession.deviceId,
+            p_visit_uuid: deviceActivitySession.visitId,
+          },
+        );
+        if (error) throw error;
+      } catch (error) {
+        console.error("Device activity update error:", error);
+      } finally {
+        requestInFlight = false;
+      }
+    };
+    const handleVisibilityChange = () => {
+      if (globalThis.document.visibilityState === "visible") {
+        void updateLastActivity();
+      }
+    };
+    const interval = globalThis.setInterval(updateLastActivity, 5 * 60_000);
+    globalThis.document.addEventListener(
+      "visibilitychange",
+      handleVisibilityChange,
+    );
+
+    return () => {
+      active = false;
+      globalThis.clearInterval(interval);
+      globalThis.document.removeEventListener(
+        "visibilitychange",
+        handleVisibilityChange,
+      );
+    };
+  }, [deviceActivitySession]);
+
+  useEffect(() => {
+    if (!user?.id || !deviceActivitySession) return undefined;
+
+    let active = true;
+    void Promise.resolve()
+      .then(() =>
+        requireSupabaseClient().rpc("link_device_activity_visit", {
+          p_device_uuid: deviceActivitySession.deviceId,
+          p_visit_uuid: deviceActivitySession.visitId,
+        }),
+      )
+      .then(({ error }) => {
+        if (error) throw error;
+      })
+      .catch((error) => {
+        if (!active) return;
+        console.error("Device activity account link error:", error);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [deviceActivitySession, user?.id]);
 
   useEffect(() => {
     cryptoPricesRef.current = cryptoPrices;
@@ -2270,6 +2487,15 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
       setBackendOverview(null);
       setBackendError("");
       setBackendActionMessage("");
+      setDeviceActivityDevices([]);
+      setDeviceActivityTotal(0);
+      setDeviceActivityHasMore(false);
+      setDeviceActivityError("");
+      setExpandedDeviceActivityId(null);
+      setDeviceActivityVisits([]);
+      setDeviceActivityVisitsTotal(0);
+      setDeviceActivityVisitsHasMore(false);
+      setDeviceActivityVisitsError("");
       setBackendSection("overview");
       setBackendStatusFilter("all");
       setBackendSearch("");
@@ -2282,6 +2508,12 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
       setSubscriptionLoading(Boolean(nextUser));
       setSubscriptionError("");
       setSubscriptionActionMessage("");
+      setSubscriptionCheckoutPlan(null);
+      setSubscriptionPaymentOptions([]);
+      setSubscriptionPaymentOptionsLoading(false);
+      setSubscriptionPaymentOptionsError("");
+      setSubscriptionPaymentAsset("");
+      setSubscriptionPaymentNetwork("");
       setBotStatus(null);
       setBotConfigDraft({});
       setBotLoading(Boolean(nextUser));
@@ -2355,6 +2587,83 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
       active = false;
     };
   }, [subscriptionRefreshKey, user?.id]);
+
+  useEffect(() => {
+    if (!user?.id || !subscriptionCheckoutPlan) return undefined;
+
+    let active = true;
+    const userId = user.id;
+    setSubscriptionPaymentOptions([]);
+    setSubscriptionPaymentOptionsLoading(true);
+    setSubscriptionPaymentOptionsError("");
+
+    const loadPaymentOptions = async () => {
+      try {
+        const client = requireSupabaseClient();
+        const paymentPairs = Object.entries(SUPPORTED_ASSET_NETWORKS).flatMap(
+          ([asset, networks]) =>
+            networks.map((network) => ({ asset, network })),
+        );
+        const references = await Promise.all(
+          paymentPairs.map(async ({ asset, network }) => {
+            const { data, error } = await client.rpc(
+              "get_internal_deposit_reference",
+              { p_asset: asset, p_network: network },
+            );
+            if (
+              error?.message?.includes(
+                "No internal deposit reference is configured for this asset and network.",
+              )
+            ) {
+              return null;
+            }
+            if (error) throw error;
+            if (
+              data?.asset !== asset ||
+              data?.network !== network ||
+              typeof data?.address !== "string" ||
+              !data.address.length
+            ) {
+              throw new Error("The deposit wallet response was invalid.");
+            }
+            return data;
+          }),
+        );
+        const wallets = getConfiguredDepositWallets(
+          references.filter(Boolean),
+        );
+        if (!wallets.length) {
+          if (active && currentUserIdRef.current === userId) {
+            setSubscriptionPaymentOptionsError(
+              "No configured cryptocurrency wallets are available.",
+            );
+          }
+          return;
+        }
+
+        if (active && currentUserIdRef.current === userId) {
+          setSubscriptionPaymentOptions(wallets);
+          setSubscriptionPaymentAsset(wallets[0].asset);
+          setSubscriptionPaymentNetwork(wallets[0].network);
+        }
+      } catch (error) {
+        if (!active) return;
+        console.error("Subscription wallet load error:", error);
+        setSubscriptionPaymentOptionsError(
+          "Could not load configured cryptocurrency wallets. Please try again.",
+        );
+      } finally {
+        if (active && currentUserIdRef.current === userId) {
+          setSubscriptionPaymentOptionsLoading(false);
+        }
+      }
+    };
+
+    void loadPaymentOptions();
+    return () => {
+      active = false;
+    };
+  }, [subscriptionCheckoutPlan, user?.id]);
 
   useEffect(() => {
     if (!user?.id) return undefined;
@@ -2979,7 +3288,14 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
 
   useEffect(() => {
     let active = true;
-    if (!accountUserId || activeTab !== "backend" || !isAdmin) return undefined;
+    if (
+      !accountUserId ||
+      activeTab !== "backend" ||
+      !isAdmin ||
+      backendSection === "device-activity"
+    ) {
+      return undefined;
+    }
 
     const requestVersion = ++backendRequestVersionRef.current;
     const isCurrent = () =>
@@ -3073,6 +3389,73 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
     backendRequestKind,
     backendStatusFilter,
     backendSearch,
+    backendRefreshKey,
+  ]);
+
+  useEffect(() => {
+    let active = true;
+    if (
+      !accountUserId ||
+      activeTab !== "backend" ||
+      backendSection !== "device-activity" ||
+      !isAdmin
+    ) {
+      return undefined;
+    }
+
+    const requestVersion = ++deviceActivityRequestVersionRef.current;
+    const isCurrent = () =>
+      active &&
+      currentUserIdRef.current === accountUserId &&
+      deviceActivityRequestVersionRef.current === requestVersion;
+
+    void Promise.resolve()
+      .then(() => {
+        if (!isCurrent()) return null;
+        setDeviceActivityLoading(true);
+        setDeviceActivityError("");
+        return requireSupabaseClient().rpc("get_admin_device_activity", {
+          p_limit: 25,
+          p_offset: 0,
+        });
+      })
+      .then((result) => {
+        if (!result || !isCurrent()) return;
+        const { data, error } = result;
+        if (error) throw error;
+        if (
+          !Array.isArray(data?.devices) ||
+          !Number.isInteger(data?.total_count) ||
+          data.total_count < 0
+        ) {
+          throw new Error("The device activity response was invalid.");
+        }
+        setDeviceActivityDevices(data.devices);
+        setDeviceActivityTotal(data.total_count);
+        setDeviceActivityHasMore(data.devices.length < data.total_count);
+        setExpandedDeviceActivityId(null);
+        setDeviceActivityVisits([]);
+        setDeviceActivityVisitsTotal(0);
+        setDeviceActivityVisitsHasMore(false);
+        setDeviceActivityVisitsError("");
+      })
+      .catch((error) => {
+        if (!isCurrent()) return;
+        console.error("Device activity load error:", error);
+        setDeviceActivityError("Device activity could not be loaded.");
+      })
+      .finally(() => {
+        if (isCurrent()) setDeviceActivityLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [
+    accountUserId,
+    activeTab,
+    backendSection,
+    isAdmin,
     backendRefreshKey,
   ]);
 
@@ -3262,12 +3645,9 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
       );
       if (error) throw error;
       setNotifications((current) =>
-        current.map((notification) =>
-          notification.id === notificationId
-            ? { ...notification, read_at: new Date().toISOString() }
-            : notification,
-        ),
+        current.filter((notification) => notification.id !== notificationId),
       );
+      setNotificationsError("");
     } catch (error) {
       console.error("Mark notification read error:", error);
       setNotificationsError("Could not update notification status.");
@@ -3363,6 +3743,189 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
       setBackendError("Could not load more Backend requests.");
     } finally {
       setBackendLoading(false);
+    }
+  };
+
+  const loadMoreDeviceActivity = async () => {
+    if (
+      !isAdmin ||
+      !deviceActivityHasMore ||
+      deviceActivityLoading ||
+      deviceActivityLoadingMore
+    ) {
+      return;
+    }
+
+    const requestedUserId = user?.id;
+    const requestVersion = ++deviceActivityRequestVersionRef.current;
+    setDeviceActivityLoadingMore(true);
+    setDeviceActivityError("");
+    try {
+      const { data, error } = await requireSupabaseClient().rpc(
+        "get_admin_device_activity",
+        {
+          p_limit: 25,
+          p_offset: deviceActivityDevices.length,
+        },
+      );
+      if (error) throw error;
+      if (
+        currentUserIdRef.current !== requestedUserId ||
+        deviceActivityRequestVersionRef.current !== requestVersion
+      ) {
+        return;
+      }
+      if (
+        !Array.isArray(data?.devices) ||
+        !Number.isInteger(data?.total_count) ||
+        data.total_count < 0
+      ) {
+        throw new Error("The device activity response was invalid.");
+      }
+      setDeviceActivityDevices((current) => [...current, ...data.devices]);
+      setDeviceActivityTotal(data.total_count);
+      setDeviceActivityHasMore(
+        deviceActivityDevices.length + data.devices.length <
+          data.total_count,
+      );
+    } catch (error) {
+      if (
+        currentUserIdRef.current !== requestedUserId ||
+        deviceActivityRequestVersionRef.current !== requestVersion
+      ) {
+        return;
+      }
+      console.error("Device activity pagination error:", error);
+      setDeviceActivityError("Device activity could not be loaded.");
+    } finally {
+      if (
+        currentUserIdRef.current === requestedUserId &&
+        deviceActivityRequestVersionRef.current === requestVersion
+      ) {
+        setDeviceActivityLoadingMore(false);
+      }
+    }
+  };
+
+  const toggleDeviceVisitHistory = async (deviceUuid) => {
+    if (!isAdmin || !deviceUuid) return;
+    if (expandedDeviceActivityId === deviceUuid) {
+      deviceHistoryRequestVersionRef.current += 1;
+      setExpandedDeviceActivityId(null);
+      setDeviceActivityVisits([]);
+      setDeviceActivityVisitsError("");
+      return;
+    }
+
+    const requestedUserId = user?.id;
+    const requestVersion = ++deviceHistoryRequestVersionRef.current;
+    setExpandedDeviceActivityId(deviceUuid);
+    setDeviceActivityVisits([]);
+    setDeviceActivityVisitsTotal(0);
+    setDeviceActivityVisitsHasMore(false);
+    setDeviceActivityVisitsError("");
+    setDeviceActivityVisitsLoading(true);
+    try {
+      const { data, error } = await requireSupabaseClient().rpc(
+        "get_admin_device_visit_history",
+        {
+          p_device_uuid: deviceUuid,
+          p_limit: 25,
+          p_offset: 0,
+        },
+      );
+      if (error) throw error;
+      if (
+        currentUserIdRef.current !== requestedUserId ||
+        deviceHistoryRequestVersionRef.current !== requestVersion
+      ) {
+        return;
+      }
+      if (
+        !Array.isArray(data?.visits) ||
+        !Number.isInteger(data?.total_count) ||
+        data.total_count < 0
+      ) {
+        throw new Error("The device visit response was invalid.");
+      }
+      setDeviceActivityVisits(data.visits);
+      setDeviceActivityVisitsTotal(data.total_count);
+      setDeviceActivityVisitsHasMore(
+        data.visits.length < data.total_count,
+      );
+    } catch (error) {
+      if (deviceHistoryRequestVersionRef.current !== requestVersion) {
+        return;
+      }
+      console.error("Device visit history load error:", error);
+      setDeviceActivityVisitsError("Device activity could not be loaded.");
+    } finally {
+      if (deviceHistoryRequestVersionRef.current === requestVersion) {
+        setDeviceActivityVisitsLoading(false);
+      }
+    }
+  };
+
+  const loadMoreDeviceVisitHistory = async () => {
+    if (
+      !isAdmin ||
+      !expandedDeviceActivityId ||
+      !deviceActivityVisitsHasMore ||
+      deviceActivityVisitsLoadingMore
+    ) {
+      return;
+    }
+
+    const requestedUserId = user?.id;
+    const deviceUuid = expandedDeviceActivityId;
+    const requestVersion = ++deviceHistoryRequestVersionRef.current;
+    setDeviceActivityVisitsLoadingMore(true);
+    setDeviceActivityVisitsError("");
+    try {
+      const { data, error } = await requireSupabaseClient().rpc(
+        "get_admin_device_visit_history",
+        {
+          p_device_uuid: deviceUuid,
+          p_limit: 25,
+          p_offset: deviceActivityVisits.length,
+        },
+      );
+      if (error) throw error;
+      if (
+        currentUserIdRef.current !== requestedUserId ||
+        deviceHistoryRequestVersionRef.current !== requestVersion
+      ) {
+        return;
+      }
+      if (
+        !Array.isArray(data?.visits) ||
+        !Number.isInteger(data?.total_count) ||
+        data.total_count < 0
+      ) {
+        throw new Error("The device visit response was invalid.");
+      }
+      setDeviceActivityVisits((current) => [...current, ...data.visits]);
+      setDeviceActivityVisitsTotal(data.total_count);
+      setDeviceActivityVisitsHasMore(
+        deviceActivityVisits.length + data.visits.length <
+          data.total_count,
+      );
+    } catch (error) {
+      if (
+        currentUserIdRef.current !== requestedUserId ||
+        deviceHistoryRequestVersionRef.current !== requestVersion
+      ) {
+        return;
+      }
+      console.error("Device visit history pagination error:", error);
+      setDeviceActivityVisitsError("Device activity could not be loaded.");
+    } finally {
+      if (
+        currentUserIdRef.current === requestedUserId &&
+        deviceHistoryRequestVersionRef.current === requestVersion
+      ) {
+        setDeviceActivityVisitsLoadingMore(false);
+      }
     }
   };
 
@@ -4516,13 +5079,28 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
     void updateLandingPreference("currency", nextCurrency);
   };
 
+  const subscriptionPaymentAssets = [
+    ...new Set(subscriptionPaymentOptions.map((wallet) => wallet.asset)),
+  ];
+  const subscriptionPaymentNetworks = subscriptionPaymentOptions
+    .filter((wallet) => wallet.asset === subscriptionPaymentAsset)
+    .map((wallet) => wallet.network);
+  const selectedSubscriptionWallet = subscriptionPaymentOptions.find(
+    (wallet) =>
+      wallet.asset === subscriptionPaymentAsset &&
+      wallet.network === subscriptionPaymentNetwork,
+  );
+
   const handleSubscriptionRequest = async (planKey) => {
     if (!user?.id || subscriptionBusy || !Object.hasOwn(PLAN_PRICES, planKey)) {
       return;
     }
     setSubscriptionCheckoutPlan(planKey);
-    setSubscriptionPaymentReference("");
-    setSubscriptionPaymentName("");
+    setSubscriptionPaymentOptions([]);
+    setSubscriptionPaymentOptionsLoading(true);
+    setSubscriptionPaymentOptionsError("");
+    setSubscriptionPaymentAsset("");
+    setSubscriptionPaymentNetwork("");
     setSubscriptionActionMessage("");
     setSubscriptionError("");
   };
@@ -4537,12 +5115,11 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
     ) {
       return;
     }
-    const paymentReference = subscriptionPaymentReference.trim();
-    const paymentName = subscriptionPaymentName.trim();
-    if (!paymentName || !paymentReference) {
-      setSubscriptionError(
-        "Enter the payment account name and payment reference.",
-      );
+    if (
+      subscriptionPaymentOptionsLoading ||
+      !selectedSubscriptionWallet?.address
+    ) {
+      setSubscriptionError("Select a configured cryptocurrency wallet.");
       return;
     }
 
@@ -4561,26 +5138,34 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
     }
     try {
       const { data, error } = await requireSupabaseClient().rpc(
-        "request_subscription_change",
+        "request_subscription_wallet_change",
         {
           p_plan_key: subscriptionCheckoutPlan,
           p_idempotency_key: actionId,
-          p_payment_method: subscriptionPaymentMethod,
-          p_payment_name: paymentName,
-          p_payment_reference: paymentReference,
+          p_asset: selectedSubscriptionWallet.asset,
+          p_network: selectedSubscriptionWallet.network,
+          p_destination_address: selectedSubscriptionWallet.address,
         },
       );
       if (error) throw error;
-      if (!data?.request_id || !data?.status) {
+      if (
+        !data?.request_id ||
+        !["pending", "approved", "rejected"].includes(data.status)
+      ) {
         throw new Error("The subscription request response was invalid.");
       }
       subscriptionRequestActionIdsRef.current.delete(
         subscriptionCheckoutPlan,
       );
       setSubscriptionActionMessage(
-        "Payment submitted for review. Your subscription remains inactive until an administrator approves it.",
+        data.status === "pending"
+          ? "Plan change pending review. Your plan will activate once approved."
+          : data.status === "approved"
+            ? "Subscription request approved."
+            : "Subscription request rejected.",
       );
       setSubscriptionCheckoutPlan(null);
+      setActiveTab("dashboard");
       setSubscriptionLoading(true);
       setAdminSubscriptionLoading(true);
       setSubscriptionRefreshKey((key) => key + 1);
@@ -4713,7 +5298,7 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
         },
       );
       if (error) throw error;
-      setBotMessage("The open position was closed internally.");
+      setBotMessage("The open position was closed.");
       setBotRefreshKey((key) => key + 1);
     } catch (error) {
       console.error("Close bot trade error:", error);
@@ -6343,19 +6928,15 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
                 id="notifications-panel"
                 role="region"
                 aria-label={tx("Notifications")}
-                className="absolute right-0 mt-2 w-80 bg-[#161821] border border-zinc-800 rounded-2xl shadow-2xl py-2 z-50"
+                className="fixed right-4 top-16 mt-2 flex max-h-[70dvh] w-[calc(100vw-2rem)] max-w-[20rem] flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-[#161821] py-2 shadow-2xl z-50 md:absolute md:right-0 md:top-full md:w-80 md:max-w-none"
               >
                 <div className="px-4 py-2 border-b border-zinc-800 flex justify-between items-center">
                   <span className="font-semibold text-sm">
                     {tx("Notifications")}
                   </span>
-
-                  <span className="text-[10px] text-blue-400 font-mono">
-                    {tx("Supabase Sync")}
-                  </span>
                 </div>
 
-                <div className="max-h-64 overflow-y-auto divide-y divide-zinc-800/60">
+                <div className="min-h-0 flex-1 overflow-y-auto divide-y divide-zinc-800/60">
                   {notificationsLoading ? (
                     <div
                       className="p-4 text-xs text-zinc-500 text-center"
@@ -6383,31 +6964,28 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
                     </div>
                   ) : (
                     notifications.map((n) => (
-                      <div
+                      <button
+                        type="button"
                         key={n.id}
-                        className={`p-3 text-xs transition ${n.read_at ? "opacity-70" : "hover:bg-zinc-800/40"}`}
+                        onClick={() => handleMarkNotificationRead(n.id)}
+                        aria-label={`${tx("Mark as read")}: ${tx(n.title)}`}
+                        className="block w-full break-words p-3 text-left text-xs transition hover:bg-zinc-800/60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-400"
                       >
-                        <div className="font-medium text-zinc-200">
+                        <span className="block font-medium text-zinc-200">
                           {tx(n.title)}
-                        </div>
+                        </span>
 
-                        <div className="text-zinc-400 mt-0.5">
+                        <span className="mt-0.5 block break-words text-zinc-400">
                           {tx(n.message)}
-                        </div>
+                        </span>
 
-                        <div className="text-[10px] text-zinc-500 mt-1">
+                        <span className="mt-1 block text-[10px] text-zinc-500">
                           {formatDate(n.created_at)}
-                        </div>
-                        {!n.read_at && (
-                          <button
-                            type="button"
-                            onClick={() => handleMarkNotificationRead(n.id)}
-                            className="mt-2 text-[10px] font-medium text-blue-400 hover:text-blue-300"
-                          >
-                            {tx("Mark as read")}
-                          </button>
-                        )}
-                      </div>
+                        </span>
+                        <span className="mt-2 block text-[10px] font-medium text-blue-400">
+                          {tx("Mark as read")}
+                        </span>
+                      </button>
                     ))
                   )}
                 </div>
@@ -6416,54 +6994,6 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
           </div>
 
           {/* User Profile Menu */}
-          <label className="flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900 px-1.5 py-1.5 text-xs text-zinc-300 sm:px-2">
-            <Globe
-              className="hidden h-4 w-4 text-zinc-400 sm:block"
-              aria-hidden="true"
-            />
-            <span className="sr-only">{tx("Country")}</span>
-            <select
-              aria-label={tx("Country")}
-              value={selectedCountry}
-              onChange={(event) =>
-                void updateLandingPreference("country", event.target.value)
-              }
-              className="max-w-[72px] bg-transparent text-xs text-zinc-200 outline-none sm:max-w-[120px]"
-            >
-              <option value="">{tx("Select country")}</option>
-              {COUNTRY_OPTIONS.map(({ code, name }) => (
-                <option key={code} value={code} className="bg-[#12141a]">
-                  {tx(name)}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900 px-1.5 py-1.5 text-xs text-zinc-300 sm:px-2">
-            <Languages
-              className="hidden h-4 w-4 text-zinc-400 sm:block"
-              aria-hidden="true"
-            />
-            <span className="sr-only">{tx("Language")}</span>
-            <select
-              aria-label={tx("Language")}
-              value={selectedLanguage}
-              onChange={(event) =>
-                updateLandingPreference("language", event.target.value)
-              }
-              className="max-w-[68px] bg-transparent text-xs text-zinc-200 outline-none sm:max-w-[94px]"
-            >
-              {LANDING_LANGUAGES.map((language) => (
-                <option
-                  key={language.value}
-                  value={language.value}
-                  className="bg-[#12141a]"
-                >
-                  {language.label}
-                </option>
-              ))}
-            </select>
-          </label>
-
           <div className="relative">
             <button
               type="button"
@@ -6637,7 +7167,7 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
       )}
 
       {/* BODY LAYOUT */}
-      <div className="flex-1 flex overflow-hidden">
+      <div className="min-w-0 flex-1 flex overflow-hidden">
         {/* DESKTOP SIDEBAR */}
         <aside
           className={`${
@@ -6826,7 +7356,7 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
         <main
           id="main-content"
           tabIndex={-1}
-          className="flex-1 overflow-y-auto p-4 md:p-6 space-y-6"
+          className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto p-3 sm:p-4 md:p-6 space-y-6"
         >
           {navigationPreferenceError && (
             <p
@@ -6853,10 +7383,16 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
                     setBackendRefreshKey((key) => key + 1);
                     setAdminSubscriptionRefreshKey((key) => key + 1);
                   }}
-                  disabled={backendLoading || adminSubscriptionLoading}
+                  disabled={
+                    backendLoading ||
+                    adminSubscriptionLoading ||
+                    deviceActivityLoading
+                  }
                   className="rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
                 >
-                  {backendLoading || adminSubscriptionLoading
+                  {backendLoading ||
+                  adminSubscriptionLoading ||
+                  deviceActivityLoading
                     ? tx("Loading…")
                     : tx("Refresh Backend")}
                 </button>
@@ -6886,7 +7422,7 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
                 <div>
                   <h2 className="font-semibold">{tx("PRY price controls")}</h2>
                   <p className="mt-1 text-[11px] leading-relaxed text-zinc-400">
-                    {tx("Set the internal PRY price, movement mode, limits, speed, volatility, and pause state. Every save is checked by the admin-only database function and recorded in the audit log.")}
+                    {tx("Set the PRY price, movement mode, limits, speed, volatility, and pause state. Every save is checked by the admin-only database function and recorded in the audit log.")}
                   </p>
                 </div>
                 {pryConfigLoading && (
@@ -6990,6 +7526,7 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
                   ["fees", "Deposit Fee Settings"],
                   ["subscriptions", "Subscriptions & Capital"],
                   ["history", "Processing History"],
+                  ["device-activity", "Device Activity"],
                 ].map(([section, label]) => (
                   <button
                     key={section}
@@ -7013,6 +7550,195 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
                   </button>
                 ))}
               </nav>
+
+              {backendSection === "device-activity" && (
+                <section className="space-y-4">
+                  <div className="rounded-xl border border-zinc-800 bg-[#12141a] p-4">
+                    <p className="text-xs text-zinc-400">
+                      {tx("Visit records are kept for 12 months; device records are deleted after 24 months of inactivity.")}
+                    </p>
+                    <p className="mt-2 text-xs text-zinc-500">
+                      {tx("Total devices")}: {deviceActivityTotal}
+                    </p>
+                  </div>
+                  {deviceActivityError && (
+                    <p
+                      className="rounded-xl border border-rose-500/30 bg-rose-500/5 p-4 text-xs text-rose-200"
+                      role="alert"
+                    >
+                      {tx(deviceActivityError)}
+                    </p>
+                  )}
+                  {deviceActivityLoading &&
+                    deviceActivityDevices.length === 0 && (
+                      <p className="text-sm text-zinc-400" role="status">
+                        {tx("Loading…")}
+                      </p>
+                    )}
+                  {!deviceActivityLoading &&
+                    !deviceActivityError &&
+                    deviceActivityDevices.length === 0 && (
+                      <p className="text-sm text-zinc-400">
+                        {tx("No device activity found.")}
+                      </p>
+                    )}
+                  <div className="space-y-3">
+                    {deviceActivityDevices.map((device) => {
+                      const expanded =
+                        expandedDeviceActivityId === device.device_uuid;
+                      return (
+                        <article
+                          key={device.device_uuid}
+                          className="rounded-2xl border border-zinc-800 bg-[#12141a] p-4 sm:p-5"
+                        >
+                          <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                            <div className="min-w-0">
+                              <h2 className="break-all font-semibold text-zinc-100">
+                                {tx("Device ID")}: {device.display_id}
+                              </h2>
+                              <p className="mt-1 break-words text-sm text-zinc-300">
+                                {tx("Device")}: {tx(device.device_label)}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              aria-expanded={expanded}
+                              onClick={() =>
+                                void toggleDeviceVisitHistory(
+                                  device.device_uuid,
+                                )
+                              }
+                              className="shrink-0 rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-200 hover:bg-zinc-800"
+                            >
+                              {tx(
+                                expanded
+                                  ? "Hide visit history"
+                                  : "View visit history",
+                              )}
+                            </button>
+                          </div>
+                          <dl className="mt-4 grid gap-3 text-xs sm:grid-cols-3">
+                            <div>
+                              <dt className="text-zinc-500">
+                                {tx("First visit")}
+                              </dt>
+                              <dd className="mt-1 break-words text-zinc-200">
+                                {formatDateTime(device.first_seen_at)}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt className="text-zinc-500">
+                                {tx("Last visit")}
+                              </dt>
+                              <dd className="mt-1 break-words text-zinc-200">
+                                {formatDateTime(device.last_seen_at)}
+                              </dd>
+                            </div>
+                            <div>
+                              <dt className="text-zinc-500">
+                                {tx("Total visits")}
+                              </dt>
+                              <dd className="mt-1 text-zinc-200">
+                                {device.total_visits}
+                              </dd>
+                            </div>
+                          </dl>
+                          {expanded && (
+                            <div className="mt-4 space-y-3 border-t border-zinc-800 pt-4">
+                              <h3 className="text-sm font-medium text-zinc-200">
+                                {tx("Visit history")} (
+                                {deviceActivityVisitsTotal})
+                              </h3>
+                              {deviceActivityVisitsLoading &&
+                                deviceActivityVisits.length === 0 && (
+                                  <p
+                                    className="text-xs text-zinc-400"
+                                    role="status"
+                                  >
+                                    {tx("Loading…")}
+                                  </p>
+                                )}
+                              {deviceActivityVisitsError && (
+                                <p className="text-xs text-rose-300" role="alert">
+                                  {tx(deviceActivityVisitsError)}
+                                </p>
+                              )}
+                              {!deviceActivityVisitsLoading &&
+                                !deviceActivityVisitsError &&
+                                deviceActivityVisits.length === 0 && (
+                                  <p className="text-xs text-zinc-400">
+                                    {tx("No visits found.")}
+                                  </p>
+                                )}
+                              <ul className="divide-y divide-zinc-800">
+                                {deviceActivityVisits.map((visit) => (
+                                  <li
+                                    key={visit.visit_uuid}
+                                    className="flex flex-col gap-2 py-3 text-xs sm:flex-row sm:items-start sm:justify-between"
+                                  >
+                                    <div className="space-y-1">
+                                      <p className="text-zinc-200">
+                                        {tx("First visit")}:{" "}
+                                        {formatDateTime(visit.started_at)}
+                                      </p>
+                                      <p className="text-zinc-400">
+                                        {tx("Last activity")}:{" "}
+                                        {formatDateTime(
+                                          visit.last_activity_at,
+                                        )}
+                                      </p>
+                                      {visit.account_email && (
+                                        <p className="break-all text-zinc-400">
+                                          {tx("Account")}:{" "}
+                                          {visit.account_email}
+                                        </p>
+                                      )}
+                                    </div>
+                                    <span className="shrink-0 rounded-full border border-zinc-700 px-2 py-1 text-[10px] text-zinc-300">
+                                      {tx("Login status")}:{" "}
+                                      {tx(
+                                        visit.user_id
+                                          ? "Logged in"
+                                          : "Anonymous",
+                                      )}
+                                    </span>
+                                  </li>
+                                ))}
+                              </ul>
+                              {deviceActivityVisitsHasMore && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void loadMoreDeviceVisitHistory()
+                                  }
+                                  disabled={deviceActivityVisitsLoadingMore}
+                                  className="w-full rounded-lg border border-zinc-700 py-2 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+                                >
+                                  {deviceActivityVisitsLoadingMore
+                                    ? tx("Loading…")
+                                    : tx("Load more visits")}
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </article>
+                      );
+                    })}
+                  </div>
+                  {deviceActivityHasMore && (
+                    <button
+                      type="button"
+                      onClick={() => void loadMoreDeviceActivity()}
+                      disabled={deviceActivityLoadingMore}
+                      className="w-full rounded-xl border border-zinc-700 py-3 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+                    >
+                      {deviceActivityLoadingMore
+                        ? tx("Loading…")
+                        : tx("Load more devices")}
+                    </button>
+                  )}
+                </section>
+              )}
 
               {backendSection === "subscriptions" && (
                 <section className="space-y-5">
@@ -7131,10 +7857,42 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
                                   · {tx("Current plan")}:{" "}
                                   {request.current_plan}
                                 </p>
-                                {request.details?.payment_status && (
-                                  <p className="mt-1 text-zinc-400">
-                                    {tx("Payment")}: {tx(request.details.payment_method)} · {request.details.payment_name} · {request.details.payment_reference}
-                                  </p>
+                                {request.details?.payment_asset &&
+                                request.details?.payment_network &&
+                                request.details?.destination_address ? (
+                                  <div className="mt-2 space-y-1 text-zinc-400">
+                                    <p>
+                                      {tx("Payment")}: {tx("Crypto transfer")}
+                                    </p>
+                                    <p>
+                                      {tx("Asset & network")}:{" "}
+                                      {request.details.payment_asset} ·{" "}
+                                      {request.details.payment_network}
+                                    </p>
+                                    <div className="space-y-1">
+                                      <p>{tx("Deposit address")}</p>
+                                      <div className="flex flex-col items-start gap-2 sm:flex-row sm:items-center sm:justify-between">
+                                        <p className="break-all font-mono text-zinc-200">
+                                          {request.details.destination_address}
+                                        </p>
+                                        <AddressCopyButton
+                                          address={
+                                            request.details.destination_address
+                                          }
+                                          translate={tx}
+                                        />
+                                      </div>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  request.details?.payment_status && (
+                                    <p className="mt-1 break-all text-zinc-400">
+                                      {tx("Payment")}:{" "}
+                                      {tx(request.details.payment_method)} ·{" "}
+                                      {request.details.payment_name} ·{" "}
+                                      {request.details.payment_reference}
+                                    </p>
+                                  )
                                 )}
                               </div>
                               <time className="text-zinc-500">
@@ -7831,14 +8589,15 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
                     </button>
                   </p>
                 )}
-                {subscriptionActionMessage && (
+                {subscriptionActionMessage &&
+                  !subscriptionStatus?.pending_request && (
                   <p
                     className="rounded-lg border border-blue-500/20 bg-blue-500/5 p-3 text-xs text-blue-200"
                     role="status"
                   >
                     {tx(subscriptionActionMessage)}
                   </p>
-                )}
+                  )}
                 {subscriptionStatus && (
                   <>
                     <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -7890,9 +8649,9 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
                     </div>
                     {subscriptionStatus.pending_request && (
                       <p className="rounded-lg border border-amber-500/20 bg-amber-500/5 p-3 text-xs text-amber-200">
-                        {tx("Pending subscription request")}:{" "}
-                        {subscriptionStatus.pending_request.request_kind} ·{" "}
-                        {subscriptionStatus.pending_request.requested_plan}
+                        {tx(
+                          "Plan change pending review. Your plan will activate once approved.",
+                        )}
                       </p>
                     )}
                     <div>
@@ -7965,56 +8724,99 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
                               )}
                             </p>
                           </div>
-                          <label className="space-y-1 text-xs text-zinc-400">
-                            <span>{tx("Payment method")}</span>
-                            <select
-                              value={subscriptionPaymentMethod}
-                              onChange={(event) =>
-                                setSubscriptionPaymentMethod(event.target.value)
-                              }
-                              className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white"
+                          {subscriptionPaymentOptionsLoading ? (
+                            <p
+                              className="text-xs text-zinc-400 sm:col-span-2"
+                              role="status"
                             >
-                              <option value="bank_transfer">{tx("Bank transfer")}</option>
-                              <option value="card">{tx("Card payment reference")}</option>
-                              <option value="crypto_transfer">{tx("Crypto payment reference")}</option>
-                            </select>
-                          </label>
-                          <label className="space-y-1 text-xs text-zinc-400">
-                            <span>{tx("Account or payer name")}</span>
-                            <input
-                              type="text"
-                              required
-                              maxLength={120}
-                              value={subscriptionPaymentName}
-                              onChange={(event) =>
-                                setSubscriptionPaymentName(event.target.value)
-                              }
-                              className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white"
-                            />
-                          </label>
-                          <label className="space-y-1 text-xs text-zinc-400 sm:col-span-2">
-                            <span>{tx("Payment reference")}</span>
-                            <input
-                              type="text"
-                              required
-                              maxLength={180}
-                              value={subscriptionPaymentReference}
-                              onChange={(event) =>
-                                setSubscriptionPaymentReference(event.target.value)
-                              }
-                              placeholder={tx("Transaction, transfer, or receipt reference")}
-                              className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white"
-                            />
-                          </label>
+                              {tx("Loading…")}
+                            </p>
+                          ) : subscriptionPaymentOptionsError ? (
+                            <p
+                              className="text-xs text-rose-300 sm:col-span-2"
+                              role="alert"
+                            >
+                              {tx(subscriptionPaymentOptionsError)}
+                            </p>
+                          ) : (
+                            <>
+                              <label className="space-y-1 text-xs text-zinc-400">
+                                <span>{tx("Cryptocurrency")}</span>
+                                <select
+                                  value={subscriptionPaymentAsset}
+                                  onChange={(event) => {
+                                    const nextAsset = event.target.value;
+                                    setSubscriptionPaymentAsset(nextAsset);
+                                    setSubscriptionPaymentNetwork(
+                                      subscriptionPaymentOptions.find(
+                                        (wallet) =>
+                                          wallet.asset === nextAsset,
+                                      )?.network || "",
+                                    );
+                                  }}
+                                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white"
+                                >
+                                  {subscriptionPaymentAssets.map((asset) => (
+                                    <option key={asset} value={asset}>
+                                      {asset}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                              <label className="space-y-1 text-xs text-zinc-400">
+                                <span>{tx("Network")}</span>
+                                <select
+                                  value={subscriptionPaymentNetwork}
+                                  onChange={(event) =>
+                                    setSubscriptionPaymentNetwork(
+                                      event.target.value,
+                                    )
+                                  }
+                                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white"
+                                >
+                                  {subscriptionPaymentNetworks.map(
+                                    (network) => (
+                                      <option key={network} value={network}>
+                                        {network}
+                                      </option>
+                                    ),
+                                  )}
+                                </select>
+                              </label>
+                              {selectedSubscriptionWallet && (
+                                <div className="space-y-2 sm:col-span-2">
+                                  <p className="text-xs text-zinc-400">
+                                    {tx("Deposit address")}
+                                  </p>
+                                  <div className="flex flex-col items-start gap-3 rounded-lg border border-zinc-800 bg-[#161821] p-3 sm:flex-row sm:items-center sm:justify-between">
+                                    <p className="min-w-0 break-all font-mono text-sm text-zinc-200">
+                                      {selectedSubscriptionWallet.address}
+                                    </p>
+                                    <AddressCopyButton
+                                      address={
+                                        selectedSubscriptionWallet.address
+                                      }
+                                      translate={tx}
+                                    />
+                                  </div>
+                                </div>
+                              )}
+                            </>
+                          )}
                           <div className="flex flex-wrap gap-2 sm:col-span-2">
                             <button
                               type="submit"
-                              disabled={subscriptionBusy}
+                              disabled={
+                                subscriptionBusy ||
+                                subscriptionPaymentOptionsLoading ||
+                                Boolean(subscriptionPaymentOptionsError) ||
+                                !selectedSubscriptionWallet?.address
+                              }
                               className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white disabled:opacity-50"
                             >
                               {subscriptionBusy
                                 ? tx("Submitting…")
-                                : tx("Submit payment for approval")}
+                                : tx("Done")}
                             </button>
                             <button
                               type="button"
@@ -8215,7 +9017,7 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
                 )}
 
                 <div className="bg-[#161821] border border-zinc-800/80 rounded-xl p-4 space-y-4">
-                  <div className="grid grid-cols-3 gap-2 p-1 bg-zinc-900 rounded-lg">
+                  <div className="grid grid-cols-2 gap-2 p-1 bg-zinc-900 rounded-lg">
                     {["buy", "sell"].map((act) => (
                       <button
                         key={act}
@@ -9037,7 +9839,7 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
               <div>
                 <h1 className="text-xl font-bold">{tx("Converter")}</h1>
                 <p className="mt-1 text-xs text-zinc-400">
-                  {tx("Convert supported assets using live reference prices. This only updates internal CoinMaster balances; it does not send assets on a blockchain.")}
+                  {tx("Convert supported assets at live reference prices. Your CoinMaster balances and transaction history will be updated.")}
                 </p>
               </div>
 
@@ -9195,7 +9997,7 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
                     className="space-y-4 rounded-xl border border-emerald-500/40 bg-emerald-950/20 p-4"
                   >
                     <h2 id="converter-confirmation-title" className="font-semibold text-white">
-                      {tx("Confirm internal conversion")}
+                      {tx("Confirm conversion")}
                     </h2>
                     <p className="text-xs leading-relaxed text-zinc-300">
                       {formatAssetAmount(converterQuote.amount)} {converterFromAsset} →{" "}
@@ -9203,7 +10005,7 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
                       {tx("The displayed fee is deducted from the converted amount.")}
                     </p>
                     <p className="text-[11px] text-zinc-500">
-                      {tx("This action updates internal balances and transaction records only. No external transfer will occur.")}
+                      {tx("Your balances and transaction records will be updated. No external transfer will occur.")}
                     </p>
                     <div className="flex flex-wrap gap-2">
                       <button
@@ -9235,7 +10037,7 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
                 <div>
                   <h1 className="text-xl font-bold">{tx("Automated Bot")}</h1>
                   <p className="mt-1 text-xs text-zinc-400">
-                    {tx("Server-authorized internal positions using approved virtual trading capital")}
+                    {tx("Server-authorized positions using approved virtual trading capital")}
                   </p>
                 </div>
                 {botLoading && (
@@ -9364,7 +10166,7 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
                       {botConfigSaving ? tx("Saving…") : tx("Save strategy settings")}
                     </button>
                     <p className="mt-3 text-[10px] leading-5 text-zinc-500">
-                      {tx("Proposed starting rules are configurable but not yet backtested or enabled for autonomous operation. No external exchange, blockchain, or real-money order is connected.")}
+                      {tx("Proposed starting rules are configurable but have not been backtested or enabled for autonomous operation. No external exchange or real-money order is connected.")}
                     </p>
                   </form>
 
@@ -9414,7 +10216,7 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
                         </table>
                       </div>
                     ) : (
-                      <p className="mt-3 text-xs text-zinc-500">{tx("No open internal positions")}</p>
+                      <p className="mt-3 text-xs text-zinc-500">{tx("No open positions")}</p>
                     )}
                   </div>
 
@@ -9736,9 +10538,17 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
                                         <p className="text-zinc-500">
                                           {tx("Deposit address")}
                                         </p>
-                                        <p className="mt-1 break-all font-mono text-zinc-200">
-                                          {transaction.destination_address}
-                                        </p>
+                                        <div className="mt-1 flex flex-col items-start gap-2 sm:flex-row sm:items-center sm:justify-between">
+                                          <p className="min-w-0 break-all font-mono text-zinc-200">
+                                            {transaction.destination_address}
+                                          </p>
+                                          <AddressCopyButton
+                                            address={
+                                              transaction.destination_address
+                                            }
+                                            translate={tx}
+                                          />
+                                        </div>
                                       </div>
                                     )}
                                   {transaction.type === "withdrawal" &&
@@ -10824,7 +11634,7 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
                   <h2 className="font-semibold">{tx("Withdrawals")}</h2>
                   <p className="mt-2 text-sm leading-6 text-zinc-400">
                     {tx(
-                      "Withdrawal requests are reviewed internally. The requested amount is reserved until an administrator approves or declines the request.",
+                      "Withdrawal requests are reviewed by an administrator. The requested amount is reserved until an administrator approves or declines the request.",
                     )}
                   </p>
                 </article>
@@ -11261,7 +12071,7 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
                 {walletSubTab === "deposit" && (
                   <div className="mx-auto max-w-xl space-y-6">
                     <h2 className="text-lg font-semibold">{tx("Deposit")}</h2>
-                    <div className="grid grid-cols-4 gap-2">
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                       {[
                         "Asset & network",
                         "Amount",
@@ -11388,14 +12198,20 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
                       {depositStep === 3 && (
                         <div className="space-y-3">
                           <h3 className="font-medium">
-                            {tx("Configured network reference")}
+                            {tx("Deposit address")}
                           </h3>
                           <p className="text-sm text-zinc-400">
                             {depositAsset} · {depositNetwork}
                           </p>
-                          <p className="break-all rounded-lg border border-zinc-800 bg-[#161821] p-4 font-mono text-sm text-zinc-200">
-                            {depositReferenceAddress}
-                          </p>
+                          <div className="flex flex-col items-start gap-3 rounded-lg border border-zinc-800 bg-[#161821] p-4 sm:flex-row sm:items-center sm:justify-between">
+                            <p className="min-w-0 break-all font-mono text-sm text-zinc-200">
+                              {depositReferenceAddress}
+                            </p>
+                            <AddressCopyButton
+                              address={depositReferenceAddress}
+                              translate={tx}
+                            />
+                          </div>
                         </div>
                       )}
                       {depositStep === 4 && depositFeeDetails && (
@@ -11416,8 +12232,14 @@ export default function CoinMasterApp({ initialMarketCoinId = null } = {}) {
                               <dt className="text-zinc-400">
                                 {tx("Deposit address")}
                               </dt>
-                              <dd className="break-all font-mono text-zinc-200">
-                                {depositReferenceAddress}
+                              <dd className="flex flex-col items-start gap-3 sm:flex-row sm:items-center sm:justify-between">
+                                <span className="min-w-0 break-all font-mono text-zinc-200">
+                                  {depositReferenceAddress}
+                                </span>
+                                <AddressCopyButton
+                                  address={depositReferenceAddress}
+                                  translate={tx}
+                                />
                               </dd>
                             </div>
                             <div className="flex justify-between gap-4">
