@@ -63,11 +63,13 @@ jobs:
             psql "${SUPABASE_DB_CONNECTION_STRING}" \
               --set=ON_ERROR_STOP=1 \
               --no-password \
+              --quiet \
               --tuples-only \
+              --no-align \
               --command="SET statement_timeout = '10s'; SELECT 1 AS harmless_keepalive_probe;"
           )"
 
-          if [[ "${result//[[:space:]]/}" != "1" ]]; then
+          if [[ "${result}" != "1" ]]; then
             echo "::error::Unexpected keepalive probe result."
             exit 1
           fi
